@@ -35,6 +35,7 @@ COMMAND_LABELS: dict[str, str] = {
     "close_window": "현재 창 닫기",
     "lock_screen": "화면 잠금",
     "type_text": "글자 입력",
+    "vision_click": "화면 클릭",
 }
 SAFE_COMMANDS = frozenset(
     {
@@ -44,9 +45,11 @@ SAFE_COMMANDS = frozenset(
         "show_desktop", "switch_window", "minimize_window", "open_folder",
     }
 )
-CONFIRM_COMMANDS = frozenset({"close_window", "lock_screen", "type_text"})
+CONFIRM_COMMANDS = frozenset({"close_window", "lock_screen", "type_text", "vision_click"})
 # Input that lands in the foreground window, so UIPI can silently swallow it.
-FOREGROUND_COMMANDS = frozenset({"scroll_up", "scroll_down", "minimize_window", "close_window", "type_text"})
+FOREGROUND_COMMANDS = frozenset(
+    {"scroll_up", "scroll_down", "minimize_window", "close_window", "type_text", "vision_click"}
+)
 
 # Explorer resolves shell: names to the real (possibly OneDrive-redirected) folders.
 ALLOWED_FOLDERS: dict[str, tuple[str, str]] = {
@@ -118,6 +121,16 @@ class WindowsSender:
 
     def wheel(self, delta: int) -> None:
         self.user32.mouse_event(self.MOUSEEVENTF_WHEEL, 0, 0, delta, 0)
+
+    def screen_size(self) -> tuple[int, int]:
+        """Primary monitor in physical pixels (Qt makes the process DPI aware), origin (0, 0)."""
+        return self.user32.GetSystemMetrics(0), self.user32.GetSystemMetrics(1)  # SM_CXSCREEN / SM_CYSCREEN
+
+    def click(self, x: int, y: int) -> None:
+        if not self.user32.SetCursorPos(x, y):
+            raise OSError(self._ctypes.get_last_error(), "마우스를 옮길 수 없습니다")
+        self.user32.mouse_event(0x0002, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTDOWN
+        self.user32.mouse_event(0x0004, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTUP
 
     def lock(self) -> None:
         if not self.user32.LockWorkStation():
@@ -197,6 +210,18 @@ def is_foreground_elevated(*, platform: str | None = None) -> bool:
         return False
 
 
+def normalized_to_pixels(x: Any, y: Any, size: tuple[int, int]) -> tuple[int, int] | None:
+    """Gemini's 0..1000 coordinates -> primary-monitor pixels, or None when out of range."""
+    try:
+        nx, ny = float(x), float(y)
+        width, height = int(size[0]), int(size[1])
+    except (TypeError, ValueError, IndexError):
+        return None
+    if not (0 <= nx <= 1000 and 0 <= ny <= 1000) or width <= 0 or height <= 0:
+        return None
+    return min(width - 1, round(nx / 1000 * width)), min(height - 1, round(ny / 1000 * height))
+
+
 def _default_elevation() -> tuple[bool, bool]:
     return is_process_elevated(), is_foreground_elevated()
 
@@ -263,6 +288,12 @@ def run_pc_command(
             sender.set_clipboard(text)
             sender.key_combo((VK["ctrl"], VK["v"]))
             return result(True, f"'{text}'를 입력했어요.")
+        elif command == "vision_click":
+            point = normalized_to_pixels(payload.get("x"), payload.get("y"), sender.screen_size())
+            if point is None:
+                return result(False, "클릭할 위치가 올바르지 않아요.")
+            sender.click(*point)
+            return result(True, f"'{payload.get('target') or '선택한 곳'}'을 클릭했어요.")
     except OSError as exc:
         return result(False, f"{label} 실패: {exc}")
     return result(True, f"{label} 완료")
