@@ -126,7 +126,7 @@ function showToast(message) {
 function updateEngineBadge() {
   const prefix = state.localBackend ? '로컬 앱 · ' : '';
   if (state.engineMode === 'gemini' && state.geminiApiKey) {
-    el.engineLabel.textContent = `${prefix}Gemini 2.5 Flash (무료 API)`;
+    el.engineLabel.textContent = `${prefix}Gemini 3.5 Flash (무료 API)`;
   } else if (state.engineMode === 'ollama') {
     el.engineLabel.textContent = `${prefix}Ollama (${state.ollamaModel})`;
   } else {

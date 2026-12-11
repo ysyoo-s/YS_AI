@@ -3,7 +3,7 @@
 Supports:
 1. Built-in zero-dependency Korean parser (works offline immediately)
 2. Local Ollama LLM (free, offline, http://localhost:11434)
-3. Google Gemini API (free tier, gemini-2.5-flash)
+3. Google Gemini API (free tier, gemini-3.5-flash)
 """
 
 from __future__ import annotations
@@ -13,7 +13,6 @@ import json
 import re
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta
 from typing import Any
@@ -299,7 +298,9 @@ def judge_pc_command(text: str, urgency: str = "normal") -> dict[str, Any] | Non
 VISION_CLICK_VERB = r"(클릭|눌러|누르|선택해\s*줘)"
 VISION_DESCRIBE_SUBJECT = r"((?<!바탕)(?<!바탕\s)화면|스크린|에러|오류)"
 VISION_DESCRIBE_VERB = r"(뭐|무슨|어떤|설명|읽어|요약|알려|해석)"
-VISION_MODEL = "gemini-2.5-flash"
+# gemini-2.5-flash is closed to new API keys ("no longer available to new users", 2026-12).
+GEMINI_MODEL = "gemini-3.5-flash"
+VISION_MODEL = GEMINI_MODEL
 VISION_TIMEOUT_SECONDS = 30
 
 
@@ -1046,30 +1047,28 @@ def judge_with_gemini(
     api_key: str,
     context: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"gemini-2.5-flash:generateContent?key={urllib.parse.quote(api_key)}"
-    )
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
     body = json.dumps(
         {
             "contents": [{"parts": [{"text": _build_llm_prompt(transcript, context)}]}],
             "generationConfig": {
                 "temperature": 0.2,
                 "responseMimeType": "application/json",
+                "thinkingConfig": {"thinkingLevel": "minimal"},  # a spoken reply can't wait 15s+
             },
         }
     ).encode("utf-8")
     req = urllib.request.Request(
         url,
         data=body,
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", "x-goog-api-key": (api_key or "").strip()},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=20) as resp:
+    with urllib.request.urlopen(req, timeout=30) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     raw = data["candidates"][0]["content"]["parts"][0]["text"]
     parsed = json.loads(raw)
-    return _normalize_llm_result(parsed, transcript, "gemini-2.5-flash")
+    return _normalize_llm_result(parsed, transcript, GEMINI_MODEL)
 
 
 def judge_utterance(
