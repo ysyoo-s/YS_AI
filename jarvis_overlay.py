@@ -18,7 +18,8 @@ import urllib.parse
 import webbrowser
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from string import Template
+from typing import Any, Callable
 
 from PySide6.QtCore import (
     QAbstractNativeEventFilter,
@@ -48,6 +49,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QColorDialog,
     QComboBox,
     QDialog,
     QDoubleSpinBox,
@@ -56,11 +58,14 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
     QSystemTrayIcon,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -71,6 +76,23 @@ from backend.desktop_actions import (
     TimerManager,
     execute_desktop_action,
     timer_done_message,
+)
+from backend.hud_config import (
+    AVATAR_MODES,
+    ICOSA_EDGES,
+    ICOSA_VERTICES,
+    THEME_PRESETS,
+    WIDGET_TYPES,
+    default_hud_config,
+    format_expense_summary,
+    format_system_stats,
+    get_system_stats,
+    load_hud_config,
+    orbit_ring,
+    project_point,
+    rotate_point,
+    theme_css,
+    validate_hud_config,
 )
 from backend.judgment_engine import judge_utterance
 from backend.native_voice import (
@@ -405,8 +427,10 @@ def build_overlay_wake_machine(
 
 
 class SettingsDialog(QDialog):
-    def __init__(self, config: dict[str, Any], parent: QWidget | None = None):
+    def __init__(self, config: dict[str, Any], parent: QWidget | None = None,
+                 hud: dict[str, Any] | None = None):
         super().__init__(parent)
+        self.hud = load_hud_config(hud)
         self.setWindowTitle("YS AI 설정")
         self.setWindowFlags(self.windowFlags() | Qt.WindowStaysOnTopHint)
         self.setMinimumWidth(410)
@@ -446,9 +470,21 @@ class SettingsDialog(QDialog):
             """
         )
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 18, 20, 18)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(20, 18, 20, 18)
+        self.tabs = QTabWidget()
+        self.tabs.setStyleSheet(
+            "QTabWidget::pane { border: none; } "
+            "QTabBar::tab { background: #181e2b; color: #94a3b8; padding: 7px 16px; border-radius: 9px; margin-right: 4px; } "
+            "QTabBar::tab:selected { background: #273549; color: #f8fafc; }"
+        )
+        outer.addWidget(self.tabs)
+        general = QWidget()
+        layout = QVBoxLayout(general)
+        layout.setContentsMargins(0, 10, 0, 0)
         layout.setSpacing(10)
+        self.tabs.addTab(general, "일반")
+        self.tabs.addTab(self._build_hud_tab(), "HUD 꾸미기")
 
         layout.addWidget(QLabel("마이크 입력 장치 (음성인식이 안 될 때 변경해 보세요)"))
         self.mic_combo = QComboBox()
@@ -559,7 +595,133 @@ class SettingsDialog(QDialog):
         save_btn.clicked.connect(self.accept)
         btn_row.addWidget(cancel_btn)
         btn_row.addWidget(save_btn)
-        layout.addLayout(btn_row)
+        outer.addLayout(btn_row)
+
+    # ------------------------------------------------------------------ v2 HUD tab
+
+    def _build_hud_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(0, 10, 0, 0)
+        layout.setSpacing(10)
+        theme = self.hud["theme"]
+
+        layout.addWidget(QLabel("아바타"))
+        self.avatar_combo = QComboBox()
+        for value, label in zip(AVATAR_MODES, ("2D 오브 (기본)", "3D 홀로그램 코어")):
+            self.avatar_combo.addItem(label, value)
+        self.avatar_combo.setCurrentIndex(max(0, self.avatar_combo.findData(self.hud["avatarMode"])))
+        layout.addWidget(self.avatar_combo)
+
+        layout.addWidget(QLabel("테마 프리셋"))
+        self.preset_combo = QComboBox()
+        for key, label in zip(THEME_PRESETS, ("Cyber Cyan", "Stark Gold", "Emerald", "Obsidian")):
+            self.preset_combo.addItem(label, key)
+        self.preset_combo.setCurrentIndex(max(0, self.preset_combo.findData(theme["preset"])))
+        self.preset_combo.currentIndexChanged.connect(self._on_preset_changed)
+        layout.addWidget(self.preset_combo)
+
+        layout.addWidget(QLabel("색상 (클릭해서 변경)"))
+        self.theme_values = {k: theme[k] for k in ("accent", "bg", "border", "text")}
+        self.color_buttons: dict[str, QPushButton] = {}
+        color_row = QHBoxLayout()
+        for token, label in (("accent", "강조"), ("bg", "배경"), ("border", "테두리"), ("text", "글자")):
+            btn = QPushButton(label)
+            btn.clicked.connect(lambda _=False, t=token: self._pick_color(t))
+            self.color_buttons[token] = btn
+            color_row.addWidget(btn)
+        layout.addLayout(color_row)
+
+        layout.addWidget(QLabel("패널 불투명도 (0.40 ~ 1.00)"))
+        self.opacity_spin = QDoubleSpinBox()
+        self.opacity_spin.setRange(0.4, 1.0)
+        self.opacity_spin.setSingleStep(0.02)
+        self.opacity_spin.setDecimals(2)
+        self.opacity_spin.setValue(float(theme["opacity"]))
+        self.opacity_spin.setStyleSheet(
+            "QDoubleSpinBox { background-color: #181e2b; color: #f8fafc; "
+            "border: 1px solid rgba(255, 255, 255, 24); border-radius: 10px; padding: 6px 10px; }"
+        )
+        self.opacity_spin.valueChanged.connect(self._refresh_preview)
+        layout.addWidget(self.opacity_spin)
+
+        self.preview = QFrame()
+        self.preview.setObjectName("glassShell")
+        self.preview.setFixedHeight(54)
+        prev_row = QHBoxLayout(self.preview)
+        prev_row.addWidget(QLabel("미리보기 · YS AI"))
+        prev_row.addStretch()
+        prev_btn = QPushButton("실행")
+        prev_btn.setObjectName("accentBtn")
+        prev_row.addWidget(prev_btn)
+        layout.addWidget(self.preview)
+
+        layout.addWidget(QLabel("위젯 (체크해서 표시 · ↑↓로 순서 변경)"))
+        self.widget_list = QListWidget()
+        self.widget_list.setFixedHeight(118)
+        self.widget_list.setStyleSheet(
+            "QListWidget { background: #181e2b; color: #f8fafc; border-radius: 10px; padding: 4px; }"
+        )
+        labels = dict(zip(WIDGET_TYPES, ("시계", "시스템 상태 (CPU · RAM · 배터리)", "빠른 실행 버튼", "오늘 지출 요약")))
+        for widget in self.hud["widgets"]:
+            item = QListWidgetItem(labels[widget["type"]])
+            item.setData(Qt.UserRole, widget["type"])
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked if widget["enabled"] else Qt.Unchecked)
+            self.widget_list.addItem(item)
+        layout.addWidget(self.widget_list)
+        move_row = QHBoxLayout()
+        move_row.addStretch()
+        for text, delta in (("↑", -1), ("↓", 1)):
+            btn = QPushButton(text)
+            btn.clicked.connect(lambda _=False, d=delta: self._move_widget(d))
+            move_row.addWidget(btn)
+        layout.addLayout(move_row)
+        layout.addStretch()
+
+        self._refresh_preview()
+        return tab
+
+    def _on_preset_changed(self) -> None:
+        preset = THEME_PRESETS[self.preset_combo.currentData()]
+        self.theme_values = {k: preset[k] for k in self.theme_values}
+        self.opacity_spin.setValue(float(preset["opacity"]))
+        self._refresh_preview()
+
+    def _pick_color(self, token: str) -> None:
+        color = QColorDialog.getColor(QColor(self.theme_values[token]), self, "색상 선택")
+        if color.isValid():
+            self.theme_values[token] = color.name().upper()
+            self._refresh_preview()
+
+    def _move_widget(self, delta: int) -> None:
+        row = self.widget_list.currentRow()
+        target = row + delta
+        if row < 0 or not 0 <= target < self.widget_list.count():
+            return
+        self.widget_list.insertItem(target, self.widget_list.takeItem(row))
+        self.widget_list.setCurrentRow(target)
+
+    def _refresh_preview(self) -> None:
+        for token, btn in self.color_buttons.items():
+            value = self.theme_values[token]
+            fg = "#06101c" if QColor(value).lightness() > 140 else "#f8fafc"
+            btn.setStyleSheet(f"QPushButton {{ background: {value}; color: {fg}; border-radius: 9px; }}")
+        self.preview.setStyleSheet(DRAWER_STYLE.substitute(theme_css(self._theme_payload())))
+
+    def _theme_payload(self) -> dict[str, Any]:
+        return {
+            "preset": self.preset_combo.currentData(),
+            **self.theme_values,
+            "opacity": round(float(self.opacity_spin.value()), 2),
+        }
+
+    def get_hud_values(self) -> dict[str, Any]:
+        widgets = []
+        for i in range(self.widget_list.count()):
+            item = self.widget_list.item(i)
+            widgets.append({"type": item.data(Qt.UserRole), "enabled": item.checkState() == Qt.Checked, "order": i})
+        return {"theme": self._theme_payload(), "widgets": widgets, "avatarMode": self.avatar_combo.currentData()}
 
     def _wake_payload(self) -> dict[str, Any]:
         words = [w.strip() for w in self.wake_words_input.text().split(",") if w.strip()]
@@ -655,6 +817,119 @@ class SpectrumVisualizer(QWidget):
             painter.drawRoundedRect(QRectF(x, h - 2, bar_w, 2), 1, 1)
 
 
+HOLO_RINGS = ((math.pi / 2, 0.0), (math.pi / 2, math.pi / 2), (0.35, 0.0))  # 3-axis orbit tilts
+
+
+def paint_holo_avatar(painter: QPainter, cx: float, cy: float, radius: float, t: float,
+                      energy: float, c1: QColor, c2: QColor) -> None:
+    """Voice-reactive 3D hologram core: a rotating icosahedron inside three orbit rings.
+
+    12 vertices / 30 edges projected with QPainter only (no 3D engine, no extra package).
+    Nearer edges are brighter, so depth reads without any z-buffer.
+    """
+
+    def rgba(c: QColor, a: float) -> QColor:
+        return QColor(c.red(), c.green(), c.blue(), int(max(0, min(255, a))))
+
+    spin_x, spin_y = t * 0.55, t * (0.8 + energy * 1.4)
+    for k, (tilt_x, tilt_y) in enumerate(HOLO_RINGS):
+        ring = [rotate_point(p, spin_x * 0.3, spin_y * 0.25 + k) for p in orbit_ring(tilt_x, tilt_y)]
+        pts = [project_point(p, cx, cy, radius * 1.2) for p in ring]
+        for (x1, y1, d1), (x2, y2, d2) in zip(pts, pts[1:]):
+            painter.setPen(QPen(rgba(c2, 40 + 110 * (d1 + d2) / 2), 1.1))
+            painter.drawLine(QPointF(x1, y1), QPointF(x2, y2))
+
+    scale = radius * (0.82 + energy * 0.25)
+    verts = [project_point(rotate_point(v, spin_x, spin_y), cx, cy, scale) for v in ICOSA_VERTICES]
+    for i, j in sorted(ICOSA_EDGES, key=lambda e: verts[e[0]][2] + verts[e[1]][2]):  # far edges first
+        (x1, y1, d1), (x2, y2, d2) = verts[i], verts[j]
+        depth = (d1 + d2) / 2
+        pen = QPen(rgba(c1, 60 + 170 * depth + energy * 40), 0.9 + 1.4 * depth)
+        pen.setCapStyle(Qt.RoundCap)
+        painter.setPen(pen)
+        painter.drawLine(QPointF(x1, y1), QPointF(x2, y2))
+    painter.setPen(Qt.NoPen)
+    for x, y, d in verts:
+        painter.setBrush(rgba(c2, 90 + 160 * d))
+        r = 1.4 + 2.0 * d
+        painter.drawEllipse(QRectF(x - r, y - r, r * 2, r * 2))
+
+
+# v2: drawer chrome follows the HUD theme tokens (backend.hud_config.theme_css fills $names).
+DRAWER_STYLE = Template(
+    """
+    #glassShell {
+        background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+            stop:0 $bg_top, stop:1 $bg_bottom);
+        border: 1px solid $border;
+        border-radius: 22px;
+    }
+    QLabel {
+        color: $text;
+        font-family: 'Malgun Gothic', 'Segoe UI', sans-serif;
+    }
+    QLineEdit {
+        background-color: rgba(255, 255, 255, 9);
+        color: $text;
+        border: 1px solid rgba(148, 163, 184, 40);
+        border-radius: 13px;
+        padding: 9px 13px;
+        font-size: 13px;
+    }
+    QLineEdit:focus {
+        background-color: $accent_soft;
+        border: 1px solid $accent_line;
+    }
+    QPushButton {
+        background-color: rgba(255, 255, 255, 10);
+        color: #e2e8f0;
+        border: 1px solid rgba(148, 163, 184, 38);
+        border-radius: 11px;
+        padding: 6px 11px;
+        font-size: 12px;
+        font-weight: 600;
+    }
+    QPushButton:hover {
+        background-color: $accent_soft;
+        border: 1px solid $accent_line;
+        color: #ffffff;
+    }
+    QPushButton#iconBtn {
+        border-radius: 14px;
+        padding: 0px;
+        font-size: 13px;
+        color: #94a3b8;
+        background-color: rgba(255, 255, 255, 7);
+        border: none;
+    }
+    QPushButton#iconBtn:hover {
+        background-color: $accent_soft;
+        color: #ffffff;
+    }
+    QPushButton#accentBtn {
+        background-color: $accent;
+        color: #06101c;
+        border: none;
+        border-radius: 12px;
+        font-weight: 800;
+    }
+    QPushButton#accentBtn:hover {
+        border: 1px solid rgba(255, 255, 255, 160);
+    }
+    QFrame#hudWidget {
+        background: rgba(255, 255, 255, 6);
+        border: 1px solid rgba(148, 163, 184, 30);
+        border-radius: 11px;
+    }
+    QScrollArea { background: transparent; border: none; }
+    QScrollBar:vertical { background: transparent; width: 6px; margin: 2px; }
+    QScrollBar::handle:vertical { background: rgba(148, 163, 184, 70); border-radius: 3px; min-height: 24px; }
+    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
+    """
+)
+WIDGET_REFRESH_MS = 1000  # clock every tick; stats every 3rd, expenses every 10th
+
+
 class SleekGlassDrawer(QWidget):
     """Layered dark-glass HUD drawer docked beside the orb (v1.1 redesign)."""
 
@@ -675,12 +950,13 @@ class SleekGlassDrawer(QWidget):
         "padding: 2px 8px; font-size: 10px; font-weight: 700;"
     )
 
-    def __init__(self):
+    def __init__(self, expense_provider: Callable[[], dict[str, Any]] | None = None):
         super().__init__()
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setFixedWidth(396)
         self.visual_state = "standby"
+        self.expense_provider = expense_provider
         self._action_buttons: dict[str, QPushButton] = {}
         self._fade = QPropertyAnimation(self, b"windowOpacity", self)
         self._fade.setDuration(DRAWER_FADE_MS)
@@ -695,6 +971,8 @@ class SleekGlassDrawer(QWidget):
         self._fade.setEndValue(1.0)
         self._fade.start()
         super().showEvent(event)
+        self._widget_ticks = 0  # show fresh numbers (e.g. an expense just logged) on open
+        self._refresh_widgets()
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
@@ -702,74 +980,6 @@ class SleekGlassDrawer(QWidget):
 
         self.container = QFrame()
         self.container.setObjectName("glassShell")
-        self.container.setStyleSheet(
-            """
-            #glassShell {
-                background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                    stop:0 rgba(22, 32, 52, 236), stop:0.08 rgba(12, 18, 32, 234),
-                    stop:1 rgba(9, 14, 26, 232));
-                border: 1px solid rgba(56, 189, 248, 65);
-                border-radius: 22px;
-            }
-            QLabel {
-                color: #f1f5f9;
-                font-family: 'Malgun Gothic', 'Segoe UI', sans-serif;
-            }
-            QLineEdit {
-                background-color: rgba(255, 255, 255, 9);
-                color: #f8fafc;
-                border: 1px solid rgba(148, 163, 184, 40);
-                border-radius: 13px;
-                padding: 9px 13px;
-                font-size: 13px;
-            }
-            QLineEdit:focus {
-                background-color: rgba(56, 189, 248, 14);
-                border: 1px solid rgba(56, 189, 248, 190);
-            }
-            QPushButton {
-                background-color: rgba(255, 255, 255, 10);
-                color: #e2e8f0;
-                border: 1px solid rgba(148, 163, 184, 38);
-                border-radius: 11px;
-                padding: 6px 11px;
-                font-size: 12px;
-                font-weight: 600;
-            }
-            QPushButton:hover {
-                background-color: rgba(56, 189, 248, 26);
-                border: 1px solid rgba(56, 189, 248, 150);
-                color: #ffffff;
-            }
-            QPushButton#iconBtn {
-                border-radius: 14px;
-                padding: 0px;
-                font-size: 13px;
-                color: #94a3b8;
-                background-color: rgba(255, 255, 255, 7);
-                border: none;
-            }
-            QPushButton#iconBtn:hover {
-                background-color: rgba(56, 189, 248, 30);
-                color: #ffffff;
-            }
-            QPushButton#accentBtn {
-                background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #38bdf8, stop:1 #22d3ee);
-                color: #06101c;
-                border: none;
-                border-radius: 12px;
-                font-weight: 800;
-            }
-            QPushButton#accentBtn:hover {
-                background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #7dd3fc, stop:1 #67e8f9);
-                border: 1px solid rgba(255, 255, 255, 120);
-            }
-            QScrollArea { background: transparent; border: none; }
-            QScrollBar:vertical { background: transparent; width: 6px; margin: 2px; }
-            QScrollBar::handle:vertical { background: rgba(148, 163, 184, 70); border-radius: 3px; min-height: 24px; }
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
-            """
-        )
 
         shadow = QGraphicsDropShadowEffect(self.container)
         shadow.setBlurRadius(34)
@@ -851,23 +1061,6 @@ class SleekGlassDrawer(QWidget):
         input_row.addWidget(send_btn)
         layout.addLayout(input_row)
 
-        # Quick command chips
-        chips_row = QHBoxLayout()
-        chips_row.setSpacing(6)
-        for label, sample_text in self.SAMPLES:
-            chip = QPushButton(label)
-            chip.setToolTip(sample_text)
-            chip.setStyleSheet(
-                "QPushButton { font-size: 11px; padding: 5px 10px; color: #94a3b8; "
-                "background: rgba(255,255,255,6); border: 1px solid rgba(148,163,184,30); border-radius: 13px; }"
-                "QPushButton:hover { color: #f0f9ff; background: rgba(56,189,248,24); "
-                "border: 1px solid rgba(56,189,248,140); }"
-            )
-            chip.clicked.connect(lambda _=False, t=sample_text: self._trigger_sample(t))
-            chips_row.addWidget(chip)
-        chips_row.addStretch()
-        layout.addLayout(chips_row)
-
         # Conversation & action cards
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
@@ -880,11 +1073,84 @@ class SleekGlassDrawer(QWidget):
         self.scroll.setWidget(self.result_host)
         layout.addWidget(self.scroll)
 
+        # v2 custom widget slots (clock / system stats / quick buttons / today's expenses)
+        self.widget_layout = QVBoxLayout()
+        self.widget_layout.setSpacing(6)
+        layout.addLayout(self.widget_layout)
+        self._widget_labels: dict[str, QLabel] = {}
+        self._widget_ticks = 0
+        self._widget_timer = QTimer(self)
+        self._widget_timer.timeout.connect(self._refresh_widgets)
+
+        defaults = default_hud_config()
+        self.apply_theme(defaults["theme"])
+        self.set_widgets(defaults["widgets"])
         self.set_visual_state("standby")
         self.set_wake_pill(False)
         self.set_voice_pill(DEFAULT_TTS_VOICE)
         self._show_empty()
         outer.addWidget(self.container)
+
+    # ------------------------------------------------------------------ v2 theme / widgets
+
+    def apply_theme(self, theme: dict[str, Any]) -> None:
+        self.container.setStyleSheet(DRAWER_STYLE.substitute(theme_css(theme)))
+
+    def set_widgets(self, widgets: list[dict[str, Any]]) -> None:
+        """Rebuild the bottom slots: enabled widgets only, in their saved order."""
+        while self.widget_layout.count():
+            w = self.widget_layout.takeAt(0).widget()
+            if w is not None:
+                w.setParent(None)  # vanish now, not at the next deferred-delete pass
+                w.deleteLater()
+        self._widget_labels = {}
+        for item in widgets:
+            if item.get("enabled"):
+                self.widget_layout.addWidget(self._make_widget(item["type"]))
+        self._widget_ticks = 0
+        self._refresh_widgets()
+        if self._widget_labels:
+            self._widget_timer.start(WIDGET_REFRESH_MS)
+        else:
+            self._widget_timer.stop()
+
+    def _make_widget(self, kind: str) -> QFrame:
+        frame = QFrame()
+        frame.setObjectName("hudWidget")
+        row = QHBoxLayout(frame)
+        row.setContentsMargins(10, 6, 10, 6)
+        row.setSpacing(6)
+        if kind == "quick_buttons":
+            for label, sample_text in self.SAMPLES:
+                chip = QPushButton(label)
+                chip.setToolTip(sample_text)
+                chip.setStyleSheet("QPushButton { font-size: 11px; padding: 4px 9px; border-radius: 12px; }")
+                chip.clicked.connect(lambda _=False, t=sample_text: self._trigger_sample(t))
+                row.addWidget(chip)
+            row.addStretch()
+            return frame
+        label = QLabel()
+        label.setStyleSheet("font-size: 12px; border: none; background: transparent;")
+        row.addWidget(label)
+        self._widget_labels[kind] = label
+        return frame
+
+    def _refresh_widgets(self) -> None:
+        if not self.isVisible():
+            return
+        tick = self._widget_ticks
+        self._widget_ticks += 1
+        labels = self._widget_labels
+        if "clock" in labels:
+            labels["clock"].setText(datetime.now().strftime("🕒 %H:%M:%S  ·  %m월 %d일"))
+        if "system_stats" in labels and tick % 3 == 0:
+            labels["system_stats"].setText("💻 " + format_system_stats(get_system_stats()))
+        if "recent_expenses" in labels and tick % 10 == 0:
+            try:
+                summary = self.expense_provider() if self.expense_provider else {}
+            except Exception:  # a locked / malformed CSV must never break the HUD
+                summary = {}
+            labels["recent_expenses"].setText("💳 " + format_expense_summary(summary))
 
     # ------------------------------------------------------------------ pills / state
 
@@ -1125,7 +1391,12 @@ class JarvisOverlayApp(QWidget):
             "Ctrl+Alt+Space: 즉시 음성 인식 · Ctrl+Alt+W: 호출어 대기 켜기/끄기"
         )
 
-        self.drawer = SleekGlassDrawer()
+        try:
+            self.hud = load_hud_config(self.storage.get_hud_profile())
+        except Exception:  # unreadable DB: keep the default look for this session
+            self.hud = default_hud_config()
+        self.drawer = SleekGlassDrawer(expense_provider=lambda: self.storage.summarize_expenses("today"))
+        self._apply_hud()
         self.drawer.command_submitted.connect(self.run_judgment)
         self.drawer.mic_toggled.connect(self.toggle_listening)
         self.drawer.action_triggered.connect(self.execute_action)
@@ -1623,12 +1894,19 @@ class JarvisOverlayApp(QWidget):
             result = {"ok": False, "message": f"실행 오류: {exc}"}
         return result
 
+    def _apply_hud(self) -> None:
+        self.drawer.apply_theme(self.hud["theme"])
+        self.drawer.set_widgets(self.hud["widgets"])
+
     def open_settings(self) -> None:
-        dlg = SettingsDialog(self.config, self)
+        dlg = SettingsDialog(self.config, self, hud=self.hud)
         if dlg.exec() == QDialog.Accepted:
             was_enabled = self._wake_enabled()
             self.config.update(dlg.get_values())
             save_config(self.config, self.storage)
+            self.hud = validate_hud_config(dlg.get_hud_values())
+            self.storage.save_hud_profile(self.hud)  # same SQLite profile as GET/POST /api/hud/config
+            self._apply_hud()
             self._offline_disabled = False  # let a newly chosen/installed engine be retried
             self._rebuild_wake_machine()
             self._update_wake_tray_text()
@@ -1796,6 +2074,10 @@ class JarvisOverlayApp(QWidget):
         painter.setPen(Qt.NoPen)
         painter.setBrush(aura)
         painter.drawEllipse(QRectF(cx - aura_r, cy - aura_r, aura_r * 2, aura_r * 2))
+
+        if self.hud.get("avatarMode") == "3d_holo":
+            paint_holo_avatar(painter, cx, cy, core_r, self.t, energy, c1, c2)
+            return
 
         # Layer 1: outer tick ring (36 ticks, slow clockwise; every 9th tick is a major mark)
         painter.save()
