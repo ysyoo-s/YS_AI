@@ -18,7 +18,15 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QObject, QPoint, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import (
+    QAbstractNativeEventFilter,
+    QObject,
+    QPoint,
+    QRectF,
+    Qt,
+    QTimer,
+    Signal,
+)
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -53,6 +61,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from backend.desktop_actions import (
+    DESKTOP_ACTION_TYPES,
+    TimerManager,
+    execute_desktop_action,
+    timer_done_message,
+)
 from backend.judgment_engine import judge_utterance
 from backend.native_voice import (
     NativeVoiceRecorder,
@@ -166,6 +180,95 @@ class WorkerSignals(QObject):
     tts_finished = Signal()
     offline_wake = Signal(object, bytes)  # (WakeWordMatch, preroll_pcm) from OfflineWakeListener
     offline_error = Signal(str)
+    timer_fired = Signal(dict)  # TimerManager callback (runs on a timer thread)
+
+
+# ---------------------------------------------------------------------------
+# Windows global hotkeys (user32.RegisterHotKey + QAbstractNativeEventFilter)
+# ---------------------------------------------------------------------------
+
+WM_HOTKEY = 0x0312
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_NOREPEAT = 0x4000
+VK_SPACE = 0x20
+VK_W = 0x57
+
+HOTKEY_LISTEN = 1  # Ctrl+Alt+Space: start/stop voice capture
+HOTKEY_WAKE = 2  # Ctrl+Alt+W: wake word standby ON/OFF
+GLOBAL_HOTKEYS = (
+    (HOTKEY_LISTEN, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE, "Ctrl+Alt+Space"),
+    (HOTKEY_WAKE, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_W, "Ctrl+Alt+W"),
+)
+
+
+class GlobalHotkeyManager(QAbstractNativeEventFilter):
+    """System-wide hotkeys without extra packages.
+
+    On non-Windows platforms (e.g. the Ubuntu CI) everything is a silent no-op.
+    A hotkey already taken by another app is skipped and reported in ``failed``;
+    it never raises.
+    """
+
+    def __init__(self, on_hotkey, user32: Any = None, platform: str | None = None):
+        super().__init__()
+        self.on_hotkey = on_hotkey
+        self.registered: list[int] = []
+        self.failed: list[str] = []
+        self.enabled = (platform or sys.platform) == "win32"
+        self._user32 = user32
+        if self.enabled and self._user32 is None:
+            try:
+                import ctypes
+
+                self._user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+            except Exception:
+                self.enabled = False
+
+    def register_all(self) -> list[str]:
+        if not self.enabled:
+            return []
+        for hotkey_id, modifiers, vk, label in GLOBAL_HOTKEYS:
+            try:
+                ok = bool(self._user32.RegisterHotKey(None, hotkey_id, modifiers, vk))
+            except Exception:
+                ok = False
+            if ok:
+                self.registered.append(hotkey_id)
+            else:
+                self.failed.append(label)
+        return self.failed
+
+    def unregister_all(self) -> None:
+        if not self.enabled:
+            return
+        for hotkey_id in self.registered:
+            try:
+                self._user32.UnregisterHotKey(None, hotkey_id)
+            except Exception:
+                pass
+        self.registered.clear()
+
+    def handle_message(self, message_id: int, wparam: int) -> bool:
+        if message_id != WM_HOTKEY or wparam not in self.registered:
+            return False
+        self.on_hotkey(int(wparam))
+        return True
+
+    def nativeEventFilter(self, eventType, message):  # noqa: N802 - Qt override
+        if not self.enabled or not self.registered:
+            return False, 0
+        try:
+            if bytes(eventType) not in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+                return False, 0
+            import ctypes.wintypes
+
+            msg = ctypes.wintypes.MSG.from_address(int(message))
+            if self.handle_message(int(msg.message), int(msg.wParam)):
+                return True, 0
+        except Exception:
+            pass
+        return False, 0
 
 
 def wake_settings_from_config(config: dict[str, Any]) -> dict[str, Any]:
@@ -719,7 +822,10 @@ class JarvisOverlayApp(QWidget):
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setFixedSize(self.ORB_SIZE, self.ORB_SIZE)
         self.setCursor(QCursor(Qt.OpenHandCursor))
-        self.setToolTip("클릭: 음성 인식 · 더블클릭: 패널 열기/접기 · 드래그: 이동 · 우클릭: 메뉴")
+        self.setToolTip(
+            "클릭: 음성 인식 · 더블클릭: 패널 열기/접기 · 드래그: 이동 · 우클릭: 메뉴\n"
+            "Ctrl+Alt+Space: 즉시 음성 인식 · Ctrl+Alt+W: 호출어 대기 켜기/끄기"
+        )
 
         self.drawer = SleekGlassDrawer()
         self.drawer.command_submitted.connect(self.run_judgment)
@@ -737,6 +843,10 @@ class JarvisOverlayApp(QWidget):
         self.signals.tts_finished.connect(self._on_tts_finished)
         self.signals.offline_wake.connect(self._on_offline_wake)
         self.signals.offline_error.connect(self._on_offline_error)
+        self.signals.timer_fired.connect(self._on_timer_fired)
+
+        # Desktop commands (app launch / search / timers / history queries)
+        self.timers = TimerManager()
 
         self.recorder = self._build_recorder()
 
@@ -763,7 +873,20 @@ class JarvisOverlayApp(QWidget):
         self.wake_timer = QTimer(self)
         self.wake_timer.timeout.connect(self._check_wake_timeout)
         self.wake_timer.start(WAKE_TIMEOUT_POLL_MS)
-        QApplication.instance().aboutToQuit.connect(self._stop_offline_listener)
+        app = QApplication.instance()
+        app.aboutToQuit.connect(self._stop_offline_listener)
+        app.aboutToQuit.connect(self.timers.cancel_all)
+
+        # Global hotkeys (Windows only; silently skipped elsewhere)
+        self.hotkeys = GlobalHotkeyManager(self._on_global_hotkey)
+        failed = self.hotkeys.register_all()
+        if self.hotkeys.enabled:
+            app.installNativeEventFilter(self.hotkeys)
+            app.aboutToQuit.connect(self.hotkeys.unregister_all)
+        if failed:
+            self.drawer.set_status(
+                f"단축키 {', '.join(failed)}는 다른 프로그램이 사용 중이라 등록하지 못했습니다."
+            )
 
         if self._wake_enabled():
             QTimer.singleShot(800, self._schedule_wake_listen)
@@ -1055,9 +1178,61 @@ class JarvisOverlayApp(QWidget):
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    # ------------------------------------------------------------------
+    # Global hotkeys & timers
+    # ------------------------------------------------------------------
+
+    def _on_global_hotkey(self, hotkey_id: int) -> None:
+        if hotkey_id == HOTKEY_LISTEN:
+            if not self.drawer.isVisible():
+                self.drawer.show()
+                self._dock_drawer()
+            self.toggle_listening()
+        elif hotkey_id == HOTKEY_WAKE:
+            self._toggle_wake_word()
+
+    def _on_timer_fired(self, info: dict[str, Any]) -> None:
+        message = timer_done_message(info)
+        self.drawer.set_status(message)
+        tray = getattr(self, "tray", None)
+        if tray is not None:
+            tray.showMessage("YS AI 타이머", message, QSystemTrayIcon.Information, 8000)
+        QApplication.beep()
+        if self.config.get("ttsEnabled", True):
+            speak_text_async(
+                message,
+                on_start=self.signals.tts_started.emit,
+                on_end=self.signals.tts_finished.emit,
+            )
+
+    def _speak_result(self, message: str) -> None:
+        """Read out query answers etc. through the same TTS echo-guarded path."""
+        if self.config.get("ttsEnabled", True) and message:
+            speak_text_async(
+                message,
+                on_start=self.signals.tts_started.emit,
+                on_end=self.signals.tts_finished.emit,
+            )
+
     def execute_action(self, action: dict[str, Any]) -> None:
         action_type = action.get("type")
         payload = action.get("payload") or {}
+        if action_type in DESKTOP_ACTION_TYPES:
+            try:
+                result = execute_desktop_action(
+                    action,
+                    storage=self.storage,
+                    timers=self.timers,
+                    on_timer_fire=self.signals.timer_fired.emit,
+                    open_url=webbrowser.open,
+                )
+            except Exception as exc:
+                result = {"ok": False, "message": f"실행 오류: {exc}"}
+            message = result.get("message", "")
+            self.drawer.set_status(message if result.get("ok") else f"실행 실패: {message}")
+            if result.get("ok") and action_type == "query_history":
+                self._speak_result(message)
+            return
         try:
             if action_type == "doc_create":
                 saved = self.storage.save_markdown_note(

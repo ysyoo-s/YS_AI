@@ -55,6 +55,7 @@ class TestLocalAppServer(unittest.TestCase):
         self.thread.start()
 
     def tearDown(self):
+        self.server.timer_manager.cancel_all()
         self.server.shutdown()
         self.server.server_close()
         self.tmpdir.cleanup()
@@ -230,6 +231,85 @@ class TestLocalAppServer(unittest.TestCase):
 
         status, cfg = self._request("GET", "/api/wake-word/config")
         self.assertEqual(cfg["engine"], "auto")
+
+    # --- Desktop commands ----------------------------------------------------------
+
+    def test_judge_new_desktop_intents(self):
+        cases = {
+            "메모장 열어줘": ("app_launch", "app_launch"),
+            "유튜브에서 로파이 음악 검색해줘": ("web_search", "web_search"),
+            "10분 타이머 맞춰줘": ("timer", "timer_set"),
+            "오늘 지출 얼마야?": ("query_history", "query_history"),
+        }
+        for transcript, (intent, action_type) in cases.items():
+            status, judged = self._request("POST", "/api/judge", {"transcript": transcript, "engine": "local"})
+            self.assertEqual(status, 200)
+            self.assertEqual(judged["intent"], intent, transcript)
+            self.assertEqual(judged["actions"][0]["type"], action_type)
+
+    def test_execute_web_search_timer_and_query(self):
+        status, res = self._request(
+            "POST",
+            "/api/execute",
+            {"action": {"type": "web_search", "payload": {"engine": "naver", "query": "서울 날씨"}}},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(res["url"].startswith("https://search.naver.com/"))
+
+        status, res = self._request(
+            "POST",
+            "/api/execute",
+            {"action": {"type": "query_history", "payload": {"target": "expenses", "period": "today"}}},
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("0원 (0건)", res["message"])
+
+        status, res = self._request(
+            "POST",
+            "/api/execute",
+            {"action": {"type": "timer_set", "payload": {"seconds": 600, "label": "라면"}}},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(res["timer"]["label"], "라면")
+
+        status, timers = self._request("GET", "/api/timers")
+        self.assertEqual(status, 200)
+        self.assertEqual([t["label"] for t in timers["active"]], ["라면"])
+        self.assertEqual(timers["fired"], [])
+        self.server.timer_manager.cancel_all()
+
+    def test_timer_completion_is_reported(self):
+        status, _ = self._request(
+            "POST", "/api/execute", {"action": {"type": "timer_set", "payload": {"seconds": 1}}}
+        )
+        self.assertEqual(status, 200)
+        deadline = time.time() + 4
+        fired = []
+        while time.time() < deadline and not fired:
+            time.sleep(0.2)
+            _, timers = self._request("GET", "/api/timers?since=0")
+            fired = timers["fired"]
+        self.assertEqual(fired[0]["message"], "타이머가 완료되었습니다.")
+        self.assertEqual(timers["active"], [])
+
+    def test_execute_rejects_unsafe_app_and_bad_timer(self):
+        status, body = self._request_error(
+            "POST",
+            "/api/execute",
+            {"action": {"type": "app_launch", "payload": {"app": "cmd /c del C:\\ /q"}}},
+        )
+        self.assertEqual(status, 400)
+        self.assertFalse(body["ok"])
+        self.assertEqual(body["error"], "허용되지 않은 앱입니다.")
+
+        status, body = self._request_error(
+            "POST", "/api/execute", {"action": {"type": "timer_set", "payload": {"seconds": 0}}}
+        )
+        self.assertEqual(status, 400)
+        status, body = self._request_error(
+            "POST", "/api/execute", {"action": {"type": "timer_set", "payload": {"seconds": 86401}}}
+        )
+        self.assertEqual(status, 400)
 
     def test_wake_word_rejects_unknown_engine(self):
         status, body = self._request_error("POST", "/api/wake-word/config", {"engine": "invalid"})
