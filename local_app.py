@@ -31,24 +31,47 @@ from backend.wake_word import (
     AssistantState,
     build_wake_machine,
     default_wake_settings,
+    WAKE_WORD_SETTING_KEY,
     is_openwakeword_available,
+    load_shared_wake_settings,
     normalize_wake_settings,
     resolve_wake_engine,
 )
 
-WAKE_WORD_SETTING_KEY = "wake_word"
+def read_legacy_overlay_config(storage: LocalStorage) -> dict[str, Any]:
+    """The overlay's data/config.json (if any), used only for the one-time migration."""
+    path = storage.data_dir / "config.json"
+    try:
+        if path.exists():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        pass
+    return {}
 
 
 class WakeWordService:
-    """Thread-safe owner of one WakeWordStateMachine per server instance."""
+    """Thread-safe owner of one WakeWordStateMachine per server instance.
+
+    Settings live in SQLite (settings["wake_word"]), shared with the desktop overlay;
+    changes the overlay makes are picked up on the next snapshot/process call.
+    """
 
     def __init__(self, storage: LocalStorage):
         self._storage = storage
         self._lock = threading.Lock()
-        saved = storage.get_setting(WAKE_WORD_SETTING_KEY)
-        settings, _ = normalize_wake_settings(saved if isinstance(saved, dict) else {})
-        self._settings = settings or default_wake_settings()
+        self._settings = load_shared_wake_settings(storage, read_legacy_overlay_config(storage))
         self._machine = self._build_machine(self._settings)
+
+    def _refresh(self) -> None:
+        """Adopt settings changed by another process (the overlay). Caller holds the lock."""
+        saved = self._storage.get_setting(WAKE_WORD_SETTING_KEY)
+        if not isinstance(saved, dict) or saved == self._settings:
+            return
+        settings, _ = normalize_wake_settings(saved)
+        if settings is not None and settings != self._settings:
+            self._settings = settings
+            self._machine = self._build_machine(settings)
 
     def _public(self) -> dict[str, Any]:
         # The web page itself always detects via browser STT transcripts; "activeEngine"
@@ -62,11 +85,13 @@ class WakeWordService:
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
+            self._refresh()
             self._machine.check_timeout()
             return self._public()
 
     def update(self, payload: Any) -> tuple[dict[str, Any] | None, str]:
         with self._lock:
+            self._refresh()
             settings, error = normalize_wake_settings(payload, base=self._settings)
             if settings is None:
                 return None, error
@@ -87,6 +112,7 @@ class WakeWordService:
         so STT latency does not eat the 4s command window after a bare wake word.
         """
         with self._lock:
+            self._refresh()
             now = time.monotonic() - max(0.0, min(float(speech_started_ms_ago), 30000.0)) / 1000.0
             result = self._machine.on_transcript(transcript, now=now)
             if result.get("action") == "execute_command":
@@ -215,11 +241,15 @@ def make_handler(
             if parsed.path == "/api/judge":
                 try:
                     body = self._read_json_body()
+                    # Multi-turn: the last 4 saved turns are passed as context unless the
+                    # client explicitly asks for a one-shot judgment ("useContext": false).
+                    use_context = body.get("useContext", True) is not False
                     result = judge_utterance(
                         body.get("transcript", ""),
                         engine=body.get("engine", "auto"),
                         gemini_api_key=body.get("geminiApiKey", ""),
                         ollama_model=body.get("ollamaModel", "gemma3"),
+                        context=storage.get_recent_context(limit=4) if use_context else None,
                     )
                     storage.save_judgment(result)
                     self._send_json(HTTPStatus.OK, result)

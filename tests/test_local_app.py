@@ -232,6 +232,84 @@ class TestLocalAppServer(unittest.TestCase):
         status, cfg = self._request("GET", "/api/wake-word/config")
         self.assertEqual(cfg["engine"], "auto")
 
+    # --- Multi-turn context & shared wake settings ---------------------------------
+
+    def _judge(self, transcript, **extra):
+        status, judged = self._request("POST", "/api/judge", {"transcript": transcript, "engine": "local", **extra})
+        self.assertEqual(status, 200)
+        return judged
+
+    def test_judge_uses_previous_turn_as_context(self):
+        first = self._judge("내일 오후 3시 팀 미팅 잡아줘")
+        cal = next(a for a in first["actions"] if a["type"] == "calendar_create")
+        self.assertTrue(cal["payload"]["datetime"].endswith("T15:00:00"))
+
+        second = self._judge("4시로 바꿔줘")
+        self.assertEqual(second["intent"], "schedule")
+        moved = second["actions"][0]["payload"]
+        self.assertEqual(moved["title"], cal["payload"]["title"])
+        self.assertEqual(moved["datetime"][:10], cal["payload"]["datetime"][:10])
+        self.assertTrue(moved["datetime"].endswith("T16:00:00"))
+
+        first = self._judge("점심 1만 5천원 결제")
+        second = self._judge("2만원으로 수정해줘")
+        self.assertEqual(second["actions"][0]["payload"]["amount"], 20000)
+
+    def test_judge_use_context_false_is_single_turn(self):
+        self._judge("내일 오후 3시 팀 미팅 잡아줘")
+        single = self._judge("4시로 바꿔줘", useContext=False)
+        self.assertNotIn("previousDatetime", json.dumps(single["actions"], ensure_ascii=False))
+
+    def test_clearing_history_drops_context(self):
+        self._judge("내일 오후 3시 팀 미팅 잡아줘")
+        status, _ = self._request("DELETE", "/api/history")
+        self.assertEqual(status, 200)
+        res = self._judge("4시로 바꿔줘")
+        self.assertNotIn("previousDatetime", json.dumps(res["actions"], ensure_ascii=False))
+
+    def test_wake_settings_shared_with_overlay_storage(self):
+        from backend.storage import LocalStorage
+        from backend.wake_word import WAKE_WORD_SETTING_KEY, save_shared_wake_settings
+
+        # Web -> SQLite
+        status, _ = self._request("POST", "/api/wake-word/config", {"wakeWords": ["비서야"], "enabled": True})
+        self.assertEqual(status, 200)
+        overlay_storage = LocalStorage(self.base_dir)  # what the overlay opens
+        self.assertEqual(overlay_storage.get_setting(WAKE_WORD_SETTING_KEY)["wakeWords"], ["비서야"])
+
+        # Overlay -> SQLite -> web (no restart needed)
+        save_shared_wake_settings(overlay_storage, {"enabled": False, "sensitivity": 0.4})
+        status, cfg = self._request("GET", "/api/wake-word/config")
+        self.assertFalse(cfg["enabled"])
+        self.assertAlmostEqual(cfg["sensitivity"], 0.4)
+        self.assertEqual(cfg["wakeWords"], ["비서야"])
+
+    def test_overlay_config_json_migrated_on_server_start(self):
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            data_dir = Path(tmp.name) / "data"
+            data_dir.mkdir(parents=True)
+            (data_dir / "config.json").write_text(
+                json.dumps({"wakeWordEnabled": True, "wakeWords": ["헤이 비서"], "wakeWordSensitivity": 0.55},
+                           ensure_ascii=False),
+                encoding="utf-8",
+            )
+            server = create_server("127.0.0.1", 0, base_dir=Path(tmp.name))
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/wake-word/config") as resp:
+                    cfg = json.loads(resp.read().decode("utf-8"))
+            finally:
+                server.shutdown()
+                server.server_close()
+            self.assertTrue(cfg["enabled"])
+            self.assertEqual(cfg["wakeWords"], ["헤이 비서"])
+            self.assertAlmostEqual(cfg["sensitivity"], 0.55)
+        finally:
+            tmp.cleanup()
+
     # --- Desktop commands ----------------------------------------------------------
 
     def test_judge_new_desktop_intents(self):

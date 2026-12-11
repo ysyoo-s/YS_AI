@@ -79,14 +79,21 @@ from backend.wake_word import (
     AssistantState,
     WakeWordStateMachine,
     build_wake_machine,
+    LEGACY_CONFIG_WAKE_KEYS,
+    WAKE_WORD_SETTING_KEY,
     default_wake_settings,
     is_openwakeword_available,
+    load_shared_wake_settings,
     normalize_wake_settings,
+    save_shared_wake_settings,
+    wake_settings_from_legacy_config,
+    wake_settings_to_config,
 )
 
 WAKE_PROMPT_TEXT = "네, 말씀하세요..."
 WAKE_TIMEOUT_POLL_MS = 500
 WAKE_RELISTEN_DELAY_MS = 350
+WAKE_SETTINGS_SYNC_MS = 2000  # pick up wake word changes made in the web UI (shared SQLite)
 # Error recovery (Phase 3): hard failures (mic/module/judgment errors) back off
 # 1.5s, 3s, 6s ... up to 30s so a broken microphone never makes the loop spin.
 WAKE_ERROR_BACKOFF_BASE_MS = 1500
@@ -110,7 +117,12 @@ DATA_ROOT = get_data_root()
 CONFIG_PATH = DATA_ROOT / "data" / "config.json"
 
 
-def load_config() -> dict[str, Any]:
+def load_config(storage: LocalStorage | None = None) -> dict[str, Any]:
+    """Overlay settings from config.json; wake word fields from SQLite when ``storage`` is given.
+
+    SQLite settings["wake_word"] is the single source of truth shared with the web app.
+    The first run migrates config.json's wakeWord* keys into it once.
+    """
     defaults = {
         "engine": "local",
         "ollamaModel": "gemma3",
@@ -124,18 +136,34 @@ def load_config() -> dict[str, Any]:
         "wakeWordSensitivity": default_wake_settings()["sensitivity"],
         "wakeWordEngine": default_wake_settings()["engine"],
     }
+    saved: dict[str, Any] = {}
     try:
         if CONFIG_PATH.exists():
-            saved = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            loaded = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            saved = loaded if isinstance(loaded, dict) else {}
             defaults.update(saved)
     except Exception:
         pass
+    if storage is not None:
+        try:
+            defaults.update(wake_settings_to_config(load_shared_wake_settings(storage, saved)))
+        except Exception:
+            pass  # SQLite unavailable: keep config.json values for this session
     return defaults
 
 
-def save_config(cfg: dict[str, Any]) -> None:
+def save_config(cfg: dict[str, Any], storage: LocalStorage | None = None) -> None:
+    """General settings -> config.json; wake word fields -> SQLite (shared with the web app)."""
+    to_write = dict(cfg)
+    if storage is not None:
+        try:
+            save_shared_wake_settings(storage, wake_settings_from_legacy_config(cfg))
+            for cfg_key in LEGACY_CONFIG_WAKE_KEYS.values():
+                to_write.pop(cfg_key, None)  # SQLite is the source of truth now
+        except Exception:
+            pass
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    CONFIG_PATH.write_text(json.dumps(to_write, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def open_google_calendar(payload: dict[str, Any], fallback_title: str) -> None:
@@ -277,7 +305,7 @@ def wake_settings_from_config(config: dict[str, Any]) -> dict[str, Any]:
         "enabled": bool(config.get("wakeWordEnabled", False)),
         "wakeWords": config.get("wakeWords") or default_wake_settings()["wakeWords"],
         "sensitivity": config.get("wakeWordSensitivity", default_wake_settings()["sensitivity"]),
-        "prefixOnly": True,
+        "prefixOnly": bool(config.get("wakeWordPrefixOnly", True)),
         "engine": config.get("wakeWordEngine", default_wake_settings()["engine"]),
     }
 
@@ -801,7 +829,7 @@ class JarvisOverlayApp(QWidget):
     def __init__(self):
         super().__init__()
         self.storage = LocalStorage(DATA_ROOT)
-        self.config = load_config()
+        self.config = load_config(self.storage)
         self.signals = WorkerSignals()
 
         self.mode = "standby"  # standby | listening | analyzing
@@ -888,12 +916,46 @@ class JarvisOverlayApp(QWidget):
                 f"단축키 {', '.join(failed)}는 다른 프로그램이 사용 중이라 등록하지 못했습니다."
             )
 
+        # Wake word settings changed from the web UI land in SQLite; poll and apply them.
+        self.settings_sync_timer = QTimer(self)
+        self.settings_sync_timer.timeout.connect(self._sync_wake_settings_from_storage)
+        self.settings_sync_timer.start(WAKE_SETTINGS_SYNC_MS)
+
         if self._wake_enabled():
             QTimer.singleShot(800, self._schedule_wake_listen)
 
     # ------------------------------------------------------------------
     # Wake word (Phase 2)
     # ------------------------------------------------------------------
+
+    def _sync_wake_settings_from_storage(self) -> bool:
+        """Apply wake settings saved by the web app. Returns True when something changed."""
+        try:
+            saved = self.storage.get_setting(WAKE_WORD_SETTING_KEY)
+        except Exception:
+            return False
+        if not isinstance(saved, dict):
+            return False
+        settings, _ = normalize_wake_settings(saved)
+        if settings is None:
+            return False
+        incoming = wake_settings_to_config(settings)
+        if all(self.config.get(k) == v for k, v in incoming.items()):
+            return False
+        was_enabled = self._wake_enabled()
+        self.config.update(incoming)
+        self._rebuild_wake_machine()
+        self._update_wake_tray_text()
+        if self._wake_enabled() and not was_enabled:
+            self.drawer.set_status(self._wake_idle_text())
+            self._schedule_wake_listen()
+        elif not self._wake_enabled() and was_enabled:
+            if self.recorder.is_recording and self._listen_source in ("wake", "command"):
+                self.recorder.stop()
+            self.drawer.set_status("호출어 대기를 껐습니다. (웹 설정에서 변경됨)")
+        elif self._wake_enabled():
+            self._schedule_wake_listen()
+        return True
 
     def _build_wake_machine(self) -> WakeWordStateMachine:
         return build_overlay_wake_machine(self.config, force_transcript=self._offline_disabled)
@@ -913,7 +975,7 @@ class JarvisOverlayApp(QWidget):
 
     def _set_wake_enabled(self, enabled: bool) -> None:
         self.config["wakeWordEnabled"] = bool(enabled)
-        save_config(self.config)
+        save_config(self.config, self.storage)
         self._rebuild_wake_machine()
         self._update_wake_tray_text()
         if enabled:
@@ -1165,11 +1227,16 @@ class JarvisOverlayApp(QWidget):
 
         def _worker() -> None:
             try:
+                try:
+                    context = self.storage.get_recent_context(limit=4)
+                except Exception:
+                    context = None  # history unreadable: judge single-turn
                 res = judge_utterance(
                     cleaned,
                     engine=self.config.get("engine", "local"),
                     gemini_api_key=self.config.get("geminiApiKey", ""),
                     ollama_model=self.config.get("ollamaModel", "gemma3"),
+                    context=context,
                 )
                 self.storage.save_judgment(res)
                 self.signals.judgment_ready.emit(res)
@@ -1268,7 +1335,7 @@ class JarvisOverlayApp(QWidget):
         if dlg.exec() == QDialog.Accepted:
             was_enabled = self._wake_enabled()
             self.config.update(dlg.get_values())
-            save_config(self.config)
+            save_config(self.config, self.storage)
             self._offline_disabled = False  # let a newly chosen/installed engine be retried
             self._rebuild_wake_machine()
             self._update_wake_tray_text()
@@ -1564,11 +1631,11 @@ class JarvisOverlayApp(QWidget):
 
     def _toggle_roam(self) -> None:
         self.config["freeRoam"] = not self.config.get("freeRoam", False)
-        save_config(self.config)
+        save_config(self.config, self.storage)
 
     def _toggle_tts(self) -> None:
         self.config["ttsEnabled"] = not self.config.get("ttsEnabled", True)
-        save_config(self.config)
+        save_config(self.config, self.storage)
 
 
 def main() -> None:

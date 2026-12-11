@@ -128,6 +128,27 @@ class LocalStorage:
                 continue
         return items
 
+    def get_recent_context(self, limit: int = 4) -> list[dict[str, Any]]:
+        """Last ``limit`` judgments as conversation context, ordered oldest -> newest.
+
+        Built from the judgments table, so clear_history() also clears the context.
+        """
+        limit = max(0, int(limit))
+        if limit == 0:
+            return []
+        items = self.list_history(limit=limit)
+        items.reverse()
+        return [
+            {
+                "transcript": item.get("transcript", ""),
+                "intent": item.get("intent", ""),
+                "summary": item.get("summary", ""),
+                "reply_text": item.get("reply_text", ""),
+                "actions": item.get("actions", []) if isinstance(item.get("actions"), list) else [],
+            }
+            for item in items
+        ]
+
     def clear_history(self) -> None:
         with self._connect() as conn:
             conn.execute("DELETE FROM judgments")

@@ -367,7 +367,131 @@ def parse_korean_amount(text: str) -> int | None:
     return None
 
 
-def judge_locally(transcript: str, base_dt: datetime | None = None) -> dict[str, Any]:
+# ---------------------------------------------------------------------------
+# Multi-turn follow-ups ("방금 회의 4시로 바꿔줘", "2만원으로 수정해줘")
+# ---------------------------------------------------------------------------
+
+FOLLOWUP_PATTERN = r"(바꿔|변경|수정|옮겨|고쳐)"
+CONTEXT_TEXT_LIMIT = 200
+CONTEXT_MAX_TURNS = 4
+
+_DATE_PATTERN = r"(모레|내일|오늘|다음\s*주|\d{1,2}\s*월\s*\d{1,2}\s*일)"
+_TIME_PATTERN = r"(오전|오후|저녁|아침|밤)?\s*(\d{1,2})\s*시(?!간)(?:\s*(\d{1,2})\s*분|\s*(반))?"
+
+
+def _last_action(context: list[dict[str, Any]] | None, action_type: str) -> dict[str, Any] | None:
+    """The given action from the most recent turn only (never older turns)."""
+    if not context:
+        return None
+    last = context[-1] if isinstance(context[-1], dict) else {}
+    for action in last.get("actions") or []:
+        if isinstance(action, dict) and action.get("type") == action_type:
+            return action
+    return None
+
+
+def _shift_datetime(prev_iso: str, text: str, base_dt: datetime | None) -> datetime | None:
+    """Apply only the date/time parts spoken in ``text`` to the previous event time."""
+    try:
+        prev = datetime.fromisoformat(prev_iso)
+    except (TypeError, ValueError):
+        return None
+    has_date = bool(re.search(_DATE_PATTERN, text))
+    tm = re.search(_TIME_PATTERN, text)
+    if not has_date and not tm:
+        return None
+
+    target = prev
+    if has_date:
+        parsed = datetime.fromisoformat(parse_korean_datetime(text, base_dt)["isoLocal"])
+        target = target.replace(year=parsed.year, month=parsed.month, day=parsed.day)
+    if tm:
+        meridiem = tm.group(1) or ""
+        hour = int(tm.group(2))
+        minute = 30 if tm.group(4) == "반" else (int(tm.group(3)) if tm.group(3) else 0)
+        if re.search(r"(오후|저녁|밤)", meridiem) and hour < 12:
+            hour += 12
+        elif re.search(r"(오전|아침)", meridiem) and hour == 12:
+            hour = 0
+        elif not meridiem and prev.hour >= 12 and hour < 12:
+            hour += 12  # "4시로 바꿔줘" after "오후 3시" keeps the afternoon
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            return None
+        target = target.replace(hour=hour, minute=minute)
+    return target
+
+
+def judge_followup(
+    text: str,
+    context: list[dict[str, Any]] | None,
+    base_dt: datetime | None = None,
+    urgency: str = "normal",
+) -> dict[str, Any] | None:
+    """Edit the previous turn's calendar event time or expense amount, else None."""
+    if not context or not re.search(FOLLOWUP_PATTERN, text):
+        return None
+    now_ms = int(time.time() * 1000)
+
+    prev_cal = _last_action(context, "calendar_create")
+    if prev_cal:
+        payload = prev_cal.get("payload") or {}
+        new_dt = _shift_datetime(payload.get("datetime") or "", text, base_dt)
+        if new_dt is not None:
+            title = payload.get("title") or prev_cal.get("title") or "새 일정"
+            display = new_dt.strftime("%Y.%m.%d %H:%M")
+            action = {
+                "id": f"act_cal_{now_ms}",
+                "type": "calendar_create",
+                "plugin": prev_cal.get("plugin") or "Google Calendar / 로컬 .ics",
+                "title": title,
+                "detail": display,
+                "payload": {
+                    "title": title,
+                    "datetime": new_dt.strftime("%Y-%m-%dT%H:%M:00"),
+                    "description": payload.get("description") or text,
+                    "previousDatetime": payload.get("datetime"),
+                },
+            }
+            return _command_result(
+                text, "schedule", [action],
+                f"직전 일정 '{title}'의 시간을 {display}(으)로 바꾸는 후속 지시로 판단했습니다.",
+                f"'{title}' 일정을 {display}(으)로 바꿨어요. 아래 카드에서 확인 후 실행해 주세요.",
+                urgency,
+            )
+
+    prev_sheet = _last_action(context, "sheet_append")
+    if prev_sheet:
+        amount = parse_korean_amount(text)
+        if amount is not None:
+            payload = prev_sheet.get("payload") or {}
+            action = {
+                "id": f"act_sheet_{now_ms}",
+                "type": "sheet_append",
+                "plugin": prev_sheet.get("plugin") or "로컬 CSV / Google Sheets",
+                "title": f"{amount:,}원 기록",
+                "detail": "data/logs/expenses.csv에 누적 기록",
+                "payload": {
+                    "date": payload.get("date") or datetime.now().strftime("%Y-%m-%d"),
+                    "category": payload.get("category") or "일반",
+                    "amount": amount,
+                    "memo": payload.get("memo") or text,
+                    "previousAmount": payload.get("amount"),
+                },
+            }
+            return _command_result(
+                text, "expense", [action],
+                f"직전 지출 기록의 금액을 {amount:,}원으로 바꾸는 후속 지시로 판단했습니다.",
+                f"지출 금액을 {amount:,}원으로 고쳤어요. 아래 카드에서 확인 후 실행해 주세요.",
+                urgency,
+            )
+    return None
+
+
+def judge_locally(
+    transcript: str,
+    base_dt: datetime | None = None,
+    context: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     text = (transcript or "").strip()
     actions: list[dict[str, Any]] = []
     reasons: list[str] = []
@@ -382,6 +506,10 @@ def judge_locally(transcript: str, base_dt: datetime | None = None) -> dict[str,
     command = judge_desktop_command(text, urgency)
     if command is not None:
         return command
+
+    followup = judge_followup(text, context, base_dt, urgency)
+    if followup is not None:
+        return followup
 
     date_info = parse_korean_datetime(text, base_dt)
     amount = parse_korean_amount(text)
@@ -579,10 +707,43 @@ def _normalize_llm_result(parsed: dict[str, Any], transcript: str, engine_name: 
     }
 
 
-def _build_llm_prompt(transcript: str) -> str:
+def _trim(value: Any, limit: int = CONTEXT_TEXT_LIMIT) -> str:
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def format_context_block(context: list[dict[str, Any]] | None) -> str:
+    """Render the last turns (max 4, each field trimmed to 200 chars) for an LLM prompt."""
+    if not context:
+        return ""
+    lines = ["[최근 대화 기록] (오래된 순)"]
+    for idx, turn in enumerate(context[-CONTEXT_MAX_TURNS:], start=1):
+        if not isinstance(turn, dict):
+            continue
+        actions = [
+            f"{a.get('type')}:{_trim(a.get('title'), 60)}"
+            + (f" @{a['payload'].get('datetime')}" if isinstance(a.get("payload"), dict) and a["payload"].get("datetime") else "")
+            + (f" {a['payload'].get('amount')}원" if isinstance(a.get("payload"), dict) and a["payload"].get("amount") else "")
+            for a in (turn.get("actions") or [])
+            if isinstance(a, dict)
+        ]
+        lines.append(
+            f"{idx}. 사용자: \"{_trim(turn.get('transcript'))}\" / 의도: {turn.get('intent', '')} / "
+            f"요약: {_trim(turn.get('summary'))} / 응답: {_trim(turn.get('reply_text'))}"
+            + (f" / 액션: {', '.join(actions)}" if actions else "")
+        )
+    lines.append(
+        "현재 발화가 '방금 거', '시간 바꿔줘', '금액 수정해줘' 같은 후속 지시라면 "
+        "최근 대화 기록의 대상/제목을 이어받아 JSON을 생성하라."
+    )
+    return "\n".join(lines) + "\n"
+
+
+def _build_llm_prompt(transcript: str, context: list[dict[str, Any]] | None = None) -> str:
     return (
         "당신은 한국어 음성 비서의 내용 판단 엔진입니다.\n"
-        "아래 발화를 분석해 순수 JSON 객체만 반환하세요.\n"
+        + format_context_block(context)
+        + "아래 발화를 분석해 순수 JSON 객체만 반환하세요.\n"
         '필드: intent("schedule"|"memo"|"email"|"expense"|"multi_action"|"question"'
         '|"app_launch"|"web_search"|"timer"|"query_history"), '
         'urgency("high"|"medium"|"normal"), confidence(0~1), summary, reasoning, reply_text, '
@@ -600,11 +761,12 @@ def judge_with_ollama(
     transcript: str,
     model: str = "gemma3",
     ollama_url: str = "http://127.0.0.1:11434",
+    context: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     body = json.dumps(
         {
             "model": model,
-            "prompt": _build_llm_prompt(transcript),
+            "prompt": _build_llm_prompt(transcript, context),
             "format": "json",
             "stream": False,
         }
@@ -621,14 +783,18 @@ def judge_with_ollama(
     return _normalize_llm_result(parsed, transcript, f"ollama:{model}")
 
 
-def judge_with_gemini(transcript: str, api_key: str) -> dict[str, Any]:
+def judge_with_gemini(
+    transcript: str,
+    api_key: str,
+    context: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     url = (
         "https://generativelanguage.googleapis.com/v1beta/models/"
         f"gemini-2.5-flash:generateContent?key={urllib.parse.quote(api_key)}"
     )
     body = json.dumps(
         {
-            "contents": [{"parts": [{"text": _build_llm_prompt(transcript)}]}],
+            "contents": [{"parts": [{"text": _build_llm_prompt(transcript, context)}]}],
             "generationConfig": {
                 "temperature": 0.2,
                 "responseMimeType": "application/json",
@@ -655,25 +821,30 @@ def judge_utterance(
     gemini_api_key: str = "",
     ollama_model: str = "gemma3",
     ollama_url: str = "http://127.0.0.1:11434",
+    context: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    """``context``: recent turns oldest -> newest (LocalStorage.get_recent_context()).
+
+    None or [] keeps the original single-turn behaviour.
+    """
     cleaned = (transcript or "").strip()
     if not cleaned:
         raise ValueError("분석할 발화 내용이 비어 있습니다.")
 
     if engine == "gemini" or (engine == "auto" and gemini_api_key):
         try:
-            return judge_with_gemini(cleaned, gemini_api_key)
+            return judge_with_gemini(cleaned, gemini_api_key, context=context)
         except Exception as exc:
-            fb = judge_locally(cleaned)
+            fb = judge_locally(cleaned, context=context)
             fb["reasoning"] += f" (Gemini 호출 실패로 로컬 엔진 사용: {exc})"
             return fb
 
     if engine == "ollama":
         try:
-            return judge_with_ollama(cleaned, model=ollama_model, ollama_url=ollama_url)
+            return judge_with_ollama(cleaned, model=ollama_model, ollama_url=ollama_url, context=context)
         except Exception as exc:
-            fb = judge_locally(cleaned)
+            fb = judge_locally(cleaned, context=context)
             fb["reasoning"] += f" (Ollama 호출 실패로 로컬 엔진 사용: {exc})"
             return fb
 
-    return judge_locally(cleaned)
+    return judge_locally(cleaned, context=context)
