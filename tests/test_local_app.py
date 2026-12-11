@@ -7,10 +7,15 @@ from datetime import datetime
 from pathlib import Path
 
 from backend.judgment_engine import judge_locally, parse_korean_amount, parse_korean_datetime
+from backend.native_voice import compute_pcm_rms
 from local_app import create_server
 
 
 class TestPythonJudgmentEngine(unittest.TestCase):
+    def test_compute_pcm_rms(self):
+        self.assertEqual(compute_pcm_rms(b""), 0.0)
+        self.assertGreater(compute_pcm_rms(b"\x00\x40" * 16), 0.4)
+
     def test_parse_korean_datetime(self):
         base = datetime(2026, 12, 10, 9, 0, 0)
         parsed = parse_korean_datetime("내일 오후 3시 반에 팀 미팅", base)

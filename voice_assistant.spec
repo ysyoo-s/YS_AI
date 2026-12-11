@@ -1,26 +1,35 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec for building VoiceAIAssistant.exe (single-file Windows desktop app)."""
+"""PyInstaller spec for VoiceAIAssistant.exe (Floating Transparent J.A.R.V.I.S. Desktop Overlay)."""
 
 from pathlib import Path
+from PyInstaller.utils.hooks import collect_all
 
 project_root = Path(SPECPATH)
 
+sd_datas, sd_binaries, sd_hidden = collect_all("sounddevice")
+
 datas = [
-    (str(project_root / "index.html"), "."),
-    (str(project_root / "styles"), "styles"),
-    (str(project_root / "src"), "src"),
+    *sd_datas,
+]
+
+binaries = [
+    *sd_binaries,
 ]
 
 hiddenimports = [
     "backend",
     "backend.judgment_engine",
     "backend.storage",
+    "backend.native_voice",
+    "speech_recognition",
+    "numpy",
+    *sd_hidden,
 ]
 
 a = Analysis(
-    [str(project_root / "local_app.py")],
+    [str(project_root / "jarvis_overlay.py")],
     pathex=[str(project_root)],
-    binaries=[],
+    binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],
