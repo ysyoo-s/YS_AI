@@ -361,5 +361,42 @@ class StopSpeakingTests(unittest.TestCase):
         self.assertEqual(sent, ["open", "play", "close"])  # nothing opened after a stop
 
 
+class TestFocusRestore(unittest.TestCase):
+    def test_foreground_command_restores_target_hwnd_before_input(self):
+        events = []
+
+        class RecordingSender(FakeSender):
+            def wheel(self, delta):
+                events.append(("wheel", delta))
+                super().wheel(delta)
+
+        res = pc_control.run_pc_command(
+            "scroll_down",
+            sender=RecordingSender(),
+            elevation=lambda: (False, False),
+            target_hwnd=4242,
+            restore_focus=lambda hwnd: events.append(("focus", hwnd)) or True,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(events[0], ("focus", 4242))
+        self.assertEqual(events[1][0], "wheel")
+
+    def test_non_foreground_command_skips_focus_restore(self):
+        restored = []
+        res = pc_control.run_pc_command(
+            "volume_up",
+            sender=FakeSender(),
+            elevation=lambda: (False, False),
+            target_hwnd=4242,
+            restore_focus=lambda hwnd: restored.append(hwnd) or True,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(restored, [])
+
+    def test_focus_helpers_safe_off_windows(self):
+        self.assertEqual(pc_control.get_foreground_window(platform="linux"), 0)
+        self.assertFalse(pc_control.restore_foreground_window(4242, platform="linux"))
+
+
 if __name__ == "__main__":
     unittest.main()

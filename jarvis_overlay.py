@@ -109,7 +109,7 @@ from backend.native_voice import (
     speak_text_async,
     stop_speaking,
 )
-from backend.pc_control import is_safe as is_safe_pc_command, run_pc_command
+from backend.pc_control import get_foreground_window, is_safe as is_safe_pc_command, run_pc_command
 from backend.startup import (
     is_elevated_startup_enabled,
     is_startup_enabled,
@@ -160,8 +160,8 @@ THEME_COLORS: dict[str, tuple[str, str]] = {
 STATE_LABELS = {"standby": "대기", "listening": "청취", "analyzing": "분석", "speaking": "응답"}
 SPECTRUM_BANDS = 20
 DRAWER_FADE_MS = 220
-# Browser-only / read-only commands that run as soon as they are judged (no button click).
-SAFE_AUTO_ACTION_TYPES = ("web_open", "web_search", "query_history")
+# Browser-only / read-only / allowlisted app commands that run as soon as they are judged.
+SAFE_AUTO_ACTION_TYPES = ("web_open", "web_search", "query_history", "app_launch")
 # Screen vision: describe is read-only and runs at once; a click always asks first.
 VISION_ACTION_TYPES = ("vision_describe", "vision_click")
 VISION_MAX_WIDTH = 1600  # downscale before upload; Gemini's 0..1000 coordinates don't depend on size
@@ -1492,6 +1492,7 @@ class JarvisOverlayApp(QWidget):
                 f"단축키 {', '.join(failed)}는 다른 프로그램이 사용 중이라 등록하지 못했습니다."
             )
 
+        self._last_target_hwnd = 0
         # Wake word settings changed from the web UI land in SQLite; poll and apply them.
         self.settings_sync_timer = QTimer(self)
         self.settings_sync_timer.timeout.connect(self._sync_wake_settings_from_storage)
@@ -1665,7 +1666,17 @@ class JarvisOverlayApp(QWidget):
         self._wake_resume_at = time.monotonic() + delay / 1000.0
         return delay
 
+    def _remember_external_window(self) -> None:
+        """Track the last active non-overlay HWND so foreground PC commands land in the user's window."""
+        hwnd = get_foreground_window()
+        if not hwnd:
+            return
+        own = {int(self.winId()), int(self.drawer.winId())}
+        if hwnd not in own:
+            self._last_target_hwnd = hwnd
+
     def _check_wake_timeout(self) -> None:
+        self._remember_external_window()
         if not self._wake_enabled():
             return
         if self.recorder.is_recording and self._listen_source in ("wake", "command", "confirm"):
@@ -1911,6 +1922,7 @@ class JarvisOverlayApp(QWidget):
             self.drawer.raise_()
 
     def toggle_listening(self) -> None:
+        self._remember_external_window()
         if self.recorder.is_recording:
             if self._listen_source == "wake":
                 # Orb click during background standby -> switch to an explicit manual capture.
@@ -2003,7 +2015,11 @@ class JarvisOverlayApp(QWidget):
             return self._start_vision(action)
         if action_type == "pc_control":
             # Confirm-tier commands reach here only after a spoken "예" or a click on the card.
-            result = run_pc_command(payload.get("command", ""), payload)
+            result = run_pc_command(
+                payload.get("command", ""),
+                payload,
+                target_hwnd=self._last_target_hwnd,
+            )
             message = result.get("message", "")
             self.drawer.set_status(message if result.get("ok") else f"실행 실패: {message}")
             return result

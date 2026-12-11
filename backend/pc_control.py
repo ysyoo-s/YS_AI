@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from typing import Any, Callable
 
 COMMAND_LABELS: dict[str, str] = {
@@ -222,6 +223,41 @@ def normalized_to_pixels(x: Any, y: Any, size: tuple[int, int]) -> tuple[int, in
     return min(width - 1, round(nx / 1000 * width)), min(height - 1, round(ny / 1000 * height))
 
 
+def get_foreground_window(*, platform: str | None = None) -> int:
+    """Return the active Windows HWND, or 0 off Windows / on error."""
+    if (platform or sys.platform) != "win32":
+        return 0
+    try:
+        import ctypes
+
+        return int(ctypes.windll.user32.GetForegroundWindow() or 0)
+    except (AttributeError, OSError):
+        return 0
+
+
+def restore_foreground_window(
+    hwnd: int,
+    *,
+    platform: str | None = None,
+    delay: float = 0.08,
+) -> bool:
+    """Return focus to ``hwnd`` before sending foreground input (overlay steals focus on click)."""
+    if not hwnd or (platform or sys.platform) != "win32":
+        return False
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        if not user32.IsWindow(hwnd):
+            return False
+        ok = bool(user32.SetForegroundWindow(hwnd))
+        if ok and delay > 0:
+            time.sleep(delay)
+        return ok
+    except (AttributeError, OSError):
+        return False
+
+
 def _default_elevation() -> tuple[bool, bool]:
     return is_process_elevated(), is_foreground_elevated()
 
@@ -233,6 +269,8 @@ def run_pc_command(
     sender: Any = None,
     elevation: Callable[[], tuple[bool, bool]] | None = None,
     platform: str | None = None,
+    target_hwnd: int | None = None,
+    restore_focus: Callable[[int], bool] | None = None,
 ) -> dict[str, Any]:
     """Execute one PC command. Never raises: returns {"ok", "message", "command"}.
 
@@ -254,6 +292,8 @@ def run_pc_command(
             return result(False, f"PC 제어를 초기화하지 못했습니다: {exc}")
 
     if command in FOREGROUND_COMMANDS:
+        if target_hwnd:
+            (restore_focus or restore_foreground_window)(int(target_hwnd))
         self_elevated, fg_elevated = (elevation or _default_elevation)()
         if fg_elevated and not self_elevated:
             return result(False, UIPI_MESSAGE)
