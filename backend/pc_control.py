@@ -32,6 +32,23 @@ COMMAND_LABELS: dict[str, str] = {
     "show_desktop": "바탕화면 보기",
     "switch_window": "창 전환",
     "minimize_window": "창 최소화",
+    "maximize_window": "창 최대화",
+    "snap_left": "창 왼쪽 분할",
+    "snap_right": "창 오른쪽 분할",
+    "close_tab": "현재 탭 닫기",
+    "new_tab": "새 탭 열기",
+    "reopen_tab": "닫은 탭 복구",
+    "next_tab": "다음 탭",
+    "prev_tab": "이전 탭",
+    "browser_back": "뒤로 가기",
+    "browser_forward": "앞으로 가기",
+    "refresh": "새로고침",
+    "copy": "복사",
+    "paste": "붙여넣기",
+    "undo": "실행 취소",
+    "select_all": "전체 선택",
+    "press_enter": "엔터 입력",
+    "screenshot": "화면 캡처",
     "open_folder": "폴더 열기",
     "close_window": "현재 창 닫기",
     "lock_screen": "화면 잠금",
@@ -43,13 +60,25 @@ SAFE_COMMANDS = frozenset(
         "volume_up", "volume_down", "volume_mute",
         "media_play_pause", "media_next", "media_prev",
         "scroll_up", "scroll_down",
-        "show_desktop", "switch_window", "minimize_window", "open_folder",
+        "show_desktop", "switch_window", "minimize_window", "maximize_window",
+        "snap_left", "snap_right",
+        "close_tab", "new_tab", "reopen_tab", "next_tab", "prev_tab",
+        "browser_back", "browser_forward", "refresh",
+        "copy", "paste", "undo", "select_all", "press_enter", "screenshot",
+        "open_folder",
     }
 )
 CONFIRM_COMMANDS = frozenset({"close_window", "lock_screen", "type_text", "vision_click"})
 # Input that lands in the foreground window, so UIPI can silently swallow it.
 FOREGROUND_COMMANDS = frozenset(
-    {"scroll_up", "scroll_down", "minimize_window", "close_window", "type_text", "vision_click"}
+    {
+        "scroll_up", "scroll_down",
+        "minimize_window", "maximize_window", "snap_left", "snap_right",
+        "close_tab", "new_tab", "reopen_tab", "next_tab", "prev_tab",
+        "browser_back", "browser_forward", "refresh",
+        "copy", "paste", "undo", "select_all", "press_enter",
+        "close_window", "type_text", "vision_click",
+    }
 )
 
 # Explorer resolves shell: names to the real (possibly OneDrive-redirected) folders.
@@ -65,12 +94,32 @@ SCROLL_NOTCHES = 5
 VK = {
     "volume_up": 0xAF, "volume_down": 0xAE, "volume_mute": 0xAD,
     "media_play_pause": 0xB3, "media_next": 0xB0, "media_prev": 0xB1,
-    "lwin": 0x5B, "alt": 0x12, "ctrl": 0x11, "tab": 0x09, "down": 0x28, "f4": 0x73, "d": 0x44, "v": 0x56,
+    "lwin": 0x5B, "alt": 0x12, "ctrl": 0x11, "shift": 0x10,
+    "tab": 0x09, "enter": 0x0D, "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28,
+    "f4": 0x73, "f5": 0x74,
+    "a": 0x41, "c": 0x43, "d": 0x44, "s": 0x53, "t": 0x54, "v": 0x56, "w": 0x57, "z": 0x5A,
 }
 _KEY_COMBOS: dict[str, tuple[int, ...]] = {
     "show_desktop": (VK["lwin"], VK["d"]),
     "switch_window": (VK["alt"], VK["tab"]),
     "minimize_window": (VK["lwin"], VK["down"]),
+    "maximize_window": (VK["lwin"], VK["up"]),
+    "snap_left": (VK["lwin"], VK["left"]),
+    "snap_right": (VK["lwin"], VK["right"]),
+    "close_tab": (VK["ctrl"], VK["w"]),
+    "new_tab": (VK["ctrl"], VK["t"]),
+    "reopen_tab": (VK["ctrl"], VK["shift"], VK["t"]),
+    "next_tab": (VK["ctrl"], VK["tab"]),
+    "prev_tab": (VK["ctrl"], VK["shift"], VK["tab"]),
+    "browser_back": (VK["alt"], VK["left"]),
+    "browser_forward": (VK["alt"], VK["right"]),
+    "refresh": (VK["f5"],),
+    "copy": (VK["ctrl"], VK["c"]),
+    "paste": (VK["ctrl"], VK["v"]),
+    "undo": (VK["ctrl"], VK["z"]),
+    "select_all": (VK["ctrl"], VK["a"]),
+    "press_enter": (VK["enter"],),
+    "screenshot": (VK["lwin"], VK["shift"], VK["s"]),
     "close_window": (VK["alt"], VK["f4"]),
 }
 

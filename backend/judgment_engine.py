@@ -46,6 +46,14 @@ APP_NAME_PATTERNS: tuple[tuple[str, str], ...] = (
     (r"(엣지|edge)", "edge"),
     (r"(vs\s*code|비주얼\s*스튜디오\s*코드|코드\s*에디터|vscode)", "code"),
     (r"(터미널|명령\s*프롬프트|파워\s*쉘|파워셸|terminal)", "terminal"),
+    (r"(작업\s*관리자|task\s*manager|taskmgr)", "taskmgr"),
+    (r"(그림판|mspaint|paint)", "paint"),
+    (r"(엑셀|excel)", "excel"),
+    (r"(워드|ms\s*word|word)", "word"),
+    (r"(파워\s*포인트|피피티|ppt|powerpoint)", "powerpoint"),
+    (r"(카카오\s*톡|카톡|kakaotalk)", "kakaotalk"),
+    (r"(디스코드|discord)", "discord"),
+    (r"(스포티파이|spotify)", "spotify"),
 )
 APP_LABELS = {
     "notepad": "메모장",
@@ -55,6 +63,14 @@ APP_LABELS = {
     "edge": "엣지",
     "code": "VS Code",
     "terminal": "터미널",
+    "taskmgr": "작업 관리자",
+    "paint": "그림판",
+    "excel": "엑셀",
+    "word": "워드",
+    "powerpoint": "파워포인트",
+    "kakaotalk": "카카오톡",
+    "discord": "디스코드",
+    "spotify": "스포티파이",
 }
 SEARCH_ENGINE_LABELS = {"google": "Google", "youtube": "YouTube", "naver": "네이버"}
 
@@ -212,10 +228,27 @@ def _detect_timer(text: str) -> int | None:
 # ("창 닫아") come before generic ones; folder names need "폴더" so "바탕화면 보여줘" stays show_desktop.
 PC_COMMAND_PATTERNS: tuple[tuple[str, str], ...] = (
     (r"(화면|컴퓨터|pc|피시)\s*(을|를)?\s*(잠가|잠궈|잠금|잠그)", "lock_screen"),
-    (r"(창|윈도우|프로그램)\s*(을|를)?\s*(닫아|꺼\s*줘|종료)", "close_window"),
-    (r"최소화", "minimize_window"),
+    (r"(닫은\s*탭|방금\s*닫은\s*탭|탭\s*(복구|되살려|다시\s*열어))", "reopen_tab"),
+    (r"(탭\s*(을|를)?\s*(닫아|닫기|닫어|꺼\s*줘))", "close_tab"),
+    (r"(새\s*탭|탭\s*(열어|추가))", "new_tab"),
+    (r"(다음\s*탭|오른쪽\s*탭)", "next_tab"),
+    (r"(이전\s*탭|왼쪽\s*탭)", "prev_tab"),
+    (r"(창|윈도우|프로그램|이거|현재\s*창)\s*(을|를)?\s*(닫아|닫기|닫어|꺼\s*줘|종료)", "close_window"),
+    (r"(최소화|창\s*내려)", "minimize_window"),
+    (r"(최대화|창\s*키워|전체\s*화면)", "maximize_window"),
+    (r"(왼쪽\s*(반|분할|정렬|으로\s*붙여))", "snap_left"),
+    (r"(오른쪽\s*(반|분할|정렬|으로\s*붙여))", "snap_right"),
     (r"(창\s*(을|를)?\s*(전환|바꿔|넘겨)|다른\s*창|이전\s*창)", "switch_window"),
     (r"(바탕\s*화면|데스크톱)\s*(으로|을|를)?\s*(보여|가|이동|띄워)", "show_desktop"),
+    (r"(스크린\s*샷|화면\s*캡처|캡처\s*해)", "screenshot"),
+    (r"(뒤로\s*가|이전\s*페이지)", "browser_back"),
+    (r"(앞으로\s*가|다음\s*페이지)", "browser_forward"),
+    (r"(새로\s*고침|리프레시|다시\s*불러)", "refresh"),
+    (r"(전체\s*선택|모두\s*선택)", "select_all"),
+    (r"(붙여\s*넣|페이스트)", "paste"),
+    (r"(복사\s*해|복사\s*좀|카피\s*해)", "copy"),
+    (r"(실행\s*취소|되돌려|방금\s*거\s*취소)", "undo"),
+    (r"(엔터\s*(쳐|눌러|입력))", "press_enter"),
     (r"(음소거|소리\s*(꺼|끄|없애)|뮤트)", "volume_mute"),
     (r"(볼륨|소리|음량)\s*(을|를|좀)?\s*(올려|키워|크게|높여|업)", "volume_up"),
     (r"(볼륨|소리|음량)\s*(을|를|좀)?\s*(내려|줄여|작게|낮춰|다운)", "volume_down"),
@@ -505,7 +538,7 @@ def judge_desktop_command(text: str, urgency: str = "normal") -> dict[str, Any] 
         target_label = {"expenses": "지출", "notes": "메모", "history": "판단 기록"}[query_req["target"]]
         period_label = {"today": "오늘", "week": "이번 주", "month": "이번 달", "all": "전체"}[query_req["period"]]
         keyword = ""
-        if query_req["target"] == "notes":
+        if query_req["target"] in ("notes", "history"):
             km = re.search(r"([가-힣A-Za-z0-9]+)\s*(관련|에\s*대한|들어간)", text)
             keyword = km.group(1) if km else ""
         action = {
@@ -997,20 +1030,41 @@ def format_context_block(context: list[dict[str, Any]] | None) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _build_llm_prompt(transcript: str, context: list[dict[str, Any]] | None = None) -> str:
+_DEEP_REASONING_RE = re.compile(r"(분석|비교|설계|아키텍처|코드|전략|정리해서|자세히|깊게|계획\s*세워)")
+
+
+def choose_gemini_thinking_level(transcript: str) -> str:
+    """Dual-LLM routing: fast 'minimal' for spoken commands, 'low' for analytical queries."""
+    text = (transcript or "").strip()
+    if len(text) >= 80 or _DEEP_REASONING_RE.search(text):
+        return "low"
+    return "minimal"
+
+
+def _build_llm_prompt(
+    transcript: str,
+    context: list[dict[str, Any]] | None = None,
+    persona: str | None = None,
+) -> str:
+    from backend.personas import persona_prompt_prefix
+
+    tone = f"{persona_prompt_prefix(persona)}\n" if persona else ""
     return (
         "당신은 한국어 음성 비서의 내용 판단 엔진입니다.\n"
+        + tone
         + format_context_block(context)
+        + "참고: 이 비서는 Windows PC 제어(창 닫기/최대화/분할, 화면 잠금, 볼륨/미디어, 탭, 복사/붙여넣기, 화면 클릭)를 지원합니다. "
+        "PC 제어 표현이 애매하면 지원 불가라고 단정하지 말고 명확한 명령 예시를 안내하세요.\n"
         + "아래 발화를 분석해 순수 JSON 객체만 반환하세요.\n"
         '필드: intent("schedule"|"memo"|"email"|"expense"|"multi_action"|"question"'
         '|"app_launch"|"web_open"|"web_search"|"timer"|"query_history"), '
         'urgency("high"|"medium"|"normal"), confidence(0~1), summary, reasoning, reply_text, '
         'actions([{type:"calendar_create"|"doc_create"|"email_draft"|"sheet_append"'
         '|"app_launch"|"web_open"|"web_search"|"timer_set"|"query_history", plugin, title, detail, payload}]).\n'
-        'payload 형식: app_launch {app: notepad|calc|explorer|chrome|edge|code|terminal}, '
+        'payload 형식: app_launch {app: notepad|calc|explorer|chrome|edge|code|terminal|taskmgr|paint|excel|word|powerpoint|kakaotalk|discord|spotify}, '
         'web_open {site: youtube|naver|google|gmail|calendar|github|notion|chatgpt} (검색어가 없을 때만), '
         'web_search {engine: google|youtube|naver, query}, timer_set {seconds, label}, '
-        'query_history {target: expenses|notes|history, period: today|week|month|all}.\n'
+        'query_history {target: expenses|notes|history, period: today|week|month|all, keyword}.\n'
         f"현재 시각: {datetime.now().isoformat()}\n"
         f'사용자 발화: "{transcript}"'
     )
@@ -1021,11 +1075,12 @@ def judge_with_ollama(
     model: str = "gemma3",
     ollama_url: str = "http://127.0.0.1:11434",
     context: list[dict[str, Any]] | None = None,
+    persona: str | None = None,
 ) -> dict[str, Any]:
     body = json.dumps(
         {
             "model": model,
-            "prompt": _build_llm_prompt(transcript, context),
+            "prompt": _build_llm_prompt(transcript, context, persona=persona),
             "format": "json",
             "stream": False,
         }
@@ -1046,15 +1101,17 @@ def judge_with_gemini(
     transcript: str,
     api_key: str,
     context: list[dict[str, Any]] | None = None,
+    persona: str | None = None,
 ) -> dict[str, Any]:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+    thinking_level = choose_gemini_thinking_level(transcript)
     body = json.dumps(
         {
-            "contents": [{"parts": [{"text": _build_llm_prompt(transcript, context)}]}],
+            "contents": [{"parts": [{"text": _build_llm_prompt(transcript, context, persona=persona)}]}],
             "generationConfig": {
                 "temperature": 0.2,
                 "responseMimeType": "application/json",
-                "thinkingConfig": {"thinkingLevel": "minimal"},  # a spoken reply can't wait 15s+
+                "thinkingConfig": {"thinkingLevel": thinking_level},
             },
         }
     ).encode("utf-8")
@@ -1079,6 +1136,7 @@ def judge_utterance(
     ollama_model: str = "gemma3",
     ollama_url: str = "http://127.0.0.1:11434",
     context: list[dict[str, Any]] | None = None,
+    persona: str | None = None,
 ) -> dict[str, Any]:
     """``context``: recent turns oldest -> newest (LocalStorage.get_recent_context()).
 
@@ -1096,7 +1154,7 @@ def judge_utterance(
 
     if engine == "gemini" or (engine == "auto" and gemini_api_key):
         try:
-            return judge_with_gemini(cleaned, gemini_api_key, context=context)
+            return judge_with_gemini(cleaned, gemini_api_key, context=context, persona=persona)
         except Exception as exc:
             fb = judge_locally(cleaned, context=context)
             fb["reasoning"] += f" (Gemini 호출 실패로 로컬 엔진 사용: {exc})"
@@ -1104,7 +1162,9 @@ def judge_utterance(
 
     if engine == "ollama":
         try:
-            return judge_with_ollama(cleaned, model=ollama_model, ollama_url=ollama_url, context=context)
+            return judge_with_ollama(
+                cleaned, model=ollama_model, ollama_url=ollama_url, context=context, persona=persona
+            )
         except Exception as exc:
             fb = judge_locally(cleaned, context=context)
             fb["reasoning"] += f" (Ollama 호출 실패로 로컬 엔진 사용: {exc})"

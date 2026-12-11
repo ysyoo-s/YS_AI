@@ -2,6 +2,20 @@
 
 이 프로젝트의 주요 변경 사항을 기록합니다. 형식은 [Keep a Changelog](https://keepachangelog.com/ko/1.1.0/)를 따르고, 버전은 [Semantic Versioning](https://semver.org/lang/ko/)을 따릅니다.
 
+## [2.2.0] - 2026-12-12
+
+통합 업그레이드 계획안(`ys_ai_openjavis_unified_plan.md`) **PR 1 (백엔드 코어 + 완전 PC 제어)** 반영.
+
+### Added
+- **영구 대화 검색**: `LocalStorage.search_history(keyword, period, limit)` 추가 및 `query_history` 연동
+- **페르소나 3종 (`backend/personas.py`)**: `jarvis` / `friday` / `coach` 정의 및 LLM 프롬프트 연동
+- **듀얼 LLM 라우팅**: `choose_gemini_thinking_level()`로 일반 발화는 `minimal`, 분석/설계/긴 요청은 `low` 자동 분기
+- **완전한 Windows PC 제어 확장 (`backend/pc_control.py`, `backend/desktop_actions.py`)**:
+  - 구어체 `"창 닫기"`, `"이거 닫아"` 패턴 보강 및 Gemini 프롬프트 PC 제어 안내 동기화
+  - 창 최대화·좌우 분할, 탭 제어(새 탭·닫기·복구·전환), 브라우저 뒤로/앞으로/새로고침, 복사·붙여넣기·실행취소·전체선택·엔터·스크린샷 등 17종 추가
+  - 허용 앱 8종 추가(작업 관리자, 그림판, 엑셀, 워드, 파워포인트, 카카오톡, 디스코드, 스포티파이)
+- **단위 테스트**: `tests/test_unified_core.py` 추가
+
 ## [1.0.0] - 2026-12-11
 
 첫 공식 릴리즈입니다. Windows `.exe`는 GitHub Releases로 배포합니다.

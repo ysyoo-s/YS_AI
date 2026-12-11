@@ -193,6 +193,44 @@ class LocalStorage:
             for item in items
         ]
 
+    def search_history(
+        self,
+        keyword: str = "",
+        period: str = "all",
+        limit: int = 10,
+        today: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Newest-first judgment history filtered by optional keyword and period."""
+        if period not in ("today", "week", "month", "all"):
+            raise ValueError("조회 기간은 today, week, month, all 중 하나여야 합니다.")
+        needle = (keyword or "").strip().lower()
+        cap = max(1, min(int(limit or 10), 50))
+        ref = today or datetime.now()
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT timestamp, payload_json FROM judgments ORDER BY id DESC"
+            ).fetchall()
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            if not self._period_matches(row["timestamp"] or "", period, ref):
+                continue
+            try:
+                item = json.loads(row["payload_json"])
+            except json.JSONDecodeError:
+                continue
+            if item.get("intent") == "query_history":
+                continue
+            if needle:
+                haystack = " ".join(
+                    str(item.get(k) or "") for k in ("transcript", "summary", "reply_text", "intent")
+                ).lower()
+                if needle not in haystack:
+                    continue
+            results.append(item)
+            if len(results) >= cap:
+                break
+        return results
+
     def clear_history(self) -> None:
         with self._connect() as conn:
             conn.execute("DELETE FROM judgments")

@@ -55,6 +55,54 @@ ALLOWED_APPS: dict[str, tuple[str, tuple[str, ...]]] = {
         ),
     ),
     "terminal": ("터미널", ("wt.exe", "powershell.exe")),
+    "taskmgr": ("작업 관리자", ("taskmgr.exe",)),
+    "paint": ("그림판", ("mspaint.exe",)),
+    "excel": (
+        "엑셀",
+        (
+            r"%ProgramFiles%\Microsoft Office\root\Office16\EXCEL.EXE",
+            r"%ProgramFiles(x86)%\Microsoft Office\root\Office16\EXCEL.EXE",
+            "excel.exe",
+        ),
+    ),
+    "word": (
+        "워드",
+        (
+            r"%ProgramFiles%\Microsoft Office\root\Office16\WINWORD.EXE",
+            r"%ProgramFiles(x86)%\Microsoft Office\root\Office16\WINWORD.EXE",
+            "winword.exe",
+        ),
+    ),
+    "powerpoint": (
+        "파워포인트",
+        (
+            r"%ProgramFiles%\Microsoft Office\root\Office16\POWERPNT.EXE",
+            r"%ProgramFiles(x86)%\Microsoft Office\root\Office16\POWERPNT.EXE",
+            "powerpnt.exe",
+        ),
+    ),
+    "kakaotalk": (
+        "카카오톡",
+        (
+            r"%ProgramFiles(x86)%\Kakao\KakaoTalk\KakaoTalk.exe",
+            r"%ProgramFiles%\Kakao\KakaoTalk\KakaoTalk.exe",
+            "KakaoTalk.exe",
+        ),
+    ),
+    "discord": (
+        "디스코드",
+        (
+            r"%LOCALAPPDATA%\Discord\Update.exe",
+            "Discord.exe",
+        ),
+    ),
+    "spotify": (
+        "스포티파이",
+        (
+            r"%APPDATA%\Spotify\Spotify.exe",
+            "Spotify.exe",
+        ),
+    ),
 }
 
 SEARCH_URL_TEMPLATES = {
@@ -332,21 +380,26 @@ def run_history_query(
 
     if target == "history":
         ref = today or datetime.now()
+        matched = storage.search_history(keyword=keyword, period=period, limit=limit, today=ref)
         rows = [
             {
                 "timestamp": item.get("timestamp", ""),
                 "transcript": item.get("transcript", ""),
                 "intentLabel": item.get("intentLabel", item.get("intent", "")),
             }
-            for item in storage.list_history(limit=200)
-            if storage._period_matches(item.get("timestamp", ""), period, ref)
-            and item.get("intent") != "query_history"
-        ][:limit]
+            for item in matched
+        ]
         if not rows:
-            message = f"{period_label} 판단 기록이 없습니다."
+            if keyword:
+                message = f"{period_label} '{keyword}' 관련 대화 기록이 없습니다."
+            else:
+                message = f"{period_label} 판단 기록이 없습니다."
         else:
             listed = " / ".join(r["transcript"][:24] for r in rows)
-            message = f"{period_label} 최근 기록 {len(rows)}건: {listed}"
+            if keyword:
+                message = f"{period_label} '{keyword}' 관련 기록 {len(rows)}건: {listed}"
+            else:
+                message = f"{period_label} 최근 기록 {len(rows)}건: {listed}"
         return {"ok": True, "target": target, "period": period, "message": message, "items": rows}
 
     raise ValueError("조회 대상은 expenses, notes, history 중 하나여야 합니다.")
