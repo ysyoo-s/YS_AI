@@ -276,7 +276,8 @@ def make_handler(
                     payload = action.get("payload") or {}
 
                     if action_type in DESKTOP_ACTION_TYPES:
-                        # The browser opens search tabs itself (open_url=None); timers run here
+                        # The browser opens search / web_open tabs itself (open_url=None), so the
+                        # server only validates them against the allowlist; timers run here
                         # and completions are exposed via GET /api/timers for the page to poll.
                         result = execute_desktop_action(action, storage=storage, timers=timer_manager)
                         self._send_json(

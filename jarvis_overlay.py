@@ -1,8 +1,9 @@
 """YS AI — Sleek Floating Glass & Fluid-Core Desktop Overlay (PySide6).
 
-Frameless, transparent, always-on-top luminous fluid orb directly over the Windows
-desktop, paired with a modern frosted-glass HUD drawer, live mic level meter,
-microphone selector, adaptive Korean STT, and Windows native TTS.
+Frameless, transparent, always-on-top 3-layer telemetry orb over the Windows desktop
+(state-themed: standby / listening / analyzing / speaking), paired with a layered
+dark-glass HUD drawer, a 20-band live spectrum, microphone selector, adaptive Korean
+STT, and Korean neural TTS (edge-tts) with an offline system-voice fallback.
 """
 
 from __future__ import annotations
@@ -21,8 +22,11 @@ from typing import Any
 
 from PySide6.QtCore import (
     QAbstractNativeEventFilter,
+    QEasingCurve,
     QObject,
     QPoint,
+    QPointF,
+    QPropertyAnimation,
     QRectF,
     Qt,
     QTimer,
@@ -54,7 +58,6 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMenu,
     QMessageBox,
-    QProgressBar,
     QPushButton,
     QScrollArea,
     QSystemTrayIcon,
@@ -71,9 +74,12 @@ from backend.desktop_actions import (
 )
 from backend.judgment_engine import judge_utterance
 from backend.native_voice import (
+    DEFAULT_TTS_VOICE,
+    TTS_VOICE_LABELS,
     NativeVoiceRecorder,
     OfflineWakeListener,
     list_input_devices,
+    resolve_tts_voice,
     speak_text_async,
 )
 from backend.startup import is_startup_enabled, set_startup_enabled
@@ -111,6 +117,69 @@ WAKE_ERROR_BACKOFF_BASE_MS = 1500
 WAKE_ERROR_BACKOFF_MAX_MS = 30000
 HARD_RECORDER_ERROR_PREFIXES = ("마이크 접근 실패", "마이크 모듈")
 
+# v1.1 HUD: state theme colours (primary, secondary) shared by the orb, pills and spectrum.
+THEME_COLORS: dict[str, tuple[str, str]] = {
+    "standby": ("#38BDF8", "#7DD3FC"),  # deep sapphire / ice blue
+    "listening": ("#22D3EE", "#34D399"),  # neon cyan -> emerald
+    "analyzing": ("#818CF8", "#C084FC"),  # electric violet
+    "speaking": ("#2DD4BF", "#5EEAD4"),  # mint-cyan breathing pulse
+}
+STATE_LABELS = {"standby": "대기", "listening": "청취", "analyzing": "분석", "speaking": "응답"}
+SPECTRUM_BANDS = 20
+DRAWER_FADE_MS = 220
+# Browser-only / read-only commands that run as soon as they are judged (no button click).
+SAFE_AUTO_ACTION_TYPES = ("web_open", "web_search", "query_history")
+TTS_VOICE_CHOICES = (
+    ("sunhi", "선희 — 자연스럽고 또렷한 여성 음성 (기본)"),
+    ("injoon", "인준 — 차분하고 신뢰감 있는 남성 음성"),
+    ("system", "시스템 기본 음성 (완전 오프라인)"),
+)
+
+
+def visual_state(mode: str, speaking: bool) -> str:
+    """Theme key for the orb/HUD. Background wake capture looks like standby (not distracting)."""
+    if speaking:
+        return "speaking"
+    if mode in ("listening", "analyzing"):
+        return mode
+    return "standby"
+
+
+def theme_colors(state: str) -> tuple[QColor, QColor]:
+    primary, secondary = THEME_COLORS.get(state, THEME_COLORS["standby"])
+    return QColor(primary), QColor(secondary)
+
+
+def spectrum_targets(level: float, t: float, state: str, bands: int = SPECTRUM_BANDS) -> list[float]:
+    """Target bar heights (0..1): the real mic level while listening, otherwise a calm
+    synthetic shimmer (speaking pulses, analyzing sweeps, standby idles)."""
+    out = []
+    for i in range(bands):
+        x = i / max(1, bands - 1)
+        bell = 0.35 + 0.65 * math.exp(-((x - 0.5) ** 2) / 0.08)  # voice energy sits mid-band
+        wobble = 0.5 + 0.5 * math.sin(t * 3.1 + i * 0.77) * math.cos(t * 1.7 + i * 0.31)
+        if state == "listening":
+            value = max(0.04, min(1.0, level * 1.6)) * bell * (0.55 + 0.45 * wobble)
+        elif state == "speaking":
+            value = (0.25 + 0.35 * abs(math.sin(t * 2.2))) * bell * (0.6 + 0.4 * wobble)
+        elif state == "analyzing":
+            value = 0.12 + 0.3 * max(0.0, math.sin(t * 4.0 - i * 0.45))
+        else:
+            value = 0.05 + 0.05 * wobble
+        out.append(max(0.0, min(1.0, value)))
+    return out
+
+
+def auto_executable_actions(result: dict[str, Any], enabled: bool) -> list[dict[str, Any]]:
+    """Actions to run without a click: only SAFE_AUTO_ACTION_TYPES, only when the setting is on."""
+    if not enabled:
+        return []
+    return [
+        a for a in (result.get("actions") or [])
+        if isinstance(a, dict) and a.get("type") in SAFE_AUTO_ACTION_TYPES
+    ]
+
+
 WAKE_ENGINE_LABELS = (
     ("transcript", "음성 인식(STT) 전사 방식 — 기본"),
     ("openwakeword", "openWakeWord 오프라인 ONNX (선택 설치 필요)"),
@@ -141,6 +210,8 @@ def load_config(storage: LocalStorage | None = None) -> dict[str, Any]:
         "groqApiKey": "",
         "micDeviceIndex": None,
         "ttsEnabled": True,
+        "ttsVoice": DEFAULT_TTS_VOICE,
+        "autoExecuteSafeCommands": True,
         "freeRoam": False,
         "wakeWordEnabled": False,
         "wakeWords": list(default_wake_settings()["wakeWords"]),
@@ -463,6 +534,21 @@ class SettingsDialog(QDialog):
         self.wake_engine_note.setStyleSheet("color: #64748b; font-size: 11px;")
         layout.addWidget(self.wake_engine_note)
 
+        # v1.1: neural voice + instant safe commands
+        layout.addWidget(QLabel("응답 목소리 (신경망 음성은 인터넷 연결 필요 · 실패 시 시스템 음성)"))
+        self.voice_combo = QComboBox()
+        for value, label in TTS_VOICE_CHOICES:
+            self.voice_combo.addItem(label, value)
+        voice_idx = self.voice_combo.findData(resolve_tts_voice(config.get("ttsVoice")))
+        if voice_idx >= 0:
+            self.voice_combo.setCurrentIndex(voice_idx)
+        layout.addWidget(self.voice_combo)
+
+        self.auto_exec_check = QCheckBox("안전한 명령 바로 실행 (사이트 열기 · 웹 검색 · 내 기록 조회)")
+        self.auto_exec_check.setStyleSheet("QCheckBox { color: #e2e8f0; font-size: 12px; padding-top: 6px; }")
+        self.auto_exec_check.setChecked(bool(config.get("autoExecuteSafeCommands", True)))
+        layout.addWidget(self.auto_exec_check)
+
         btn_row = QHBoxLayout()
         btn_row.setContentsMargins(0, 8, 0, 0)
         btn_row.addStretch()
@@ -500,6 +586,8 @@ class SettingsDialog(QDialog):
             "engine": self.engine_combo.currentData(),
             "ollamaModel": self.ollama_input.text().strip() or "gemma3",
             "geminiApiKey": self.gemini_input.text().strip(),
+            "ttsVoice": resolve_tts_voice(self.voice_combo.currentData()),
+            "autoExecuteSafeCommands": self.auto_exec_check.isChecked(),
             "wakeWordEnabled": settings["enabled"],
             "wakeWords": settings["wakeWords"],
             "wakeWordSensitivity": settings["sensitivity"],
@@ -507,8 +595,68 @@ class SettingsDialog(QDialog):
         }
 
 
+class SpectrumVisualizer(QWidget):
+    """20-band neon EQ bars replacing the old flat progress bar.
+
+    Listening: driven by the real mic level. Otherwise a calm synthetic shimmer in the
+    current theme colour. Bars rise fast and fall slowly like a hardware meter.
+    """
+
+    def __init__(self, bands: int = SPECTRUM_BANDS, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.bands = bands
+        self.values = [0.0] * bands
+        self.level = 0.0
+        self.state = "standby"
+        self._t = 0.0
+        self.setFixedHeight(34)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._step)
+        self._timer.start(33)
+
+    def set_level(self, level: float) -> None:
+        self.level = max(0.0, min(1.0, float(level)))
+
+    def set_state(self, state: str) -> None:
+        self.state = state if state in THEME_COLORS else "standby"
+        if self.state != "listening":
+            self.level = 0.0
+
+    def _step(self) -> None:
+        if not self.isVisible():
+            return
+        self._t += 0.033
+        targets = spectrum_targets(self.level, self._t, self.state, self.bands)
+        for i, target in enumerate(targets):
+            current = self.values[i]
+            self.values[i] = current + (target - current) * (0.55 if target > current else 0.12)
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        c1, c2 = theme_colors(self.state)
+        w, h = float(self.width()), float(self.height())
+        gap = 3.0
+        bar_w = max(2.0, (w - gap * (self.bands - 1)) / self.bands)
+        for i, value in enumerate(self.values):
+            bh = max(2.0, value * (h - 4))
+            x = i * (bar_w + gap)
+            rect = QRectF(x, h - bh, bar_w, bh)
+            grad = QLinearGradient(rect.left(), rect.bottom(), rect.left(), rect.top())
+            grad.setColorAt(0.0, QColor(c1.red(), c1.green(), c1.blue(), 150))
+            grad.setColorAt(1.0, QColor(c2.red(), c2.green(), c2.blue(), 245))
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(grad)
+            painter.drawRoundedRect(rect, bar_w / 2.4, bar_w / 2.4)
+            # faint reflection baseline glow
+            painter.setBrush(QColor(c1.red(), c1.green(), c1.blue(), 28))
+            painter.drawRoundedRect(QRectF(x, h - 2, bar_w, 2), 1, 1)
+
+
 class SleekGlassDrawer(QWidget):
-    """Modern frosted-glass floating assistant panel docked beside the orb."""
+    """Layered dark-glass HUD drawer docked beside the orb (v1.1 redesign)."""
 
     command_submitted = Signal(str)
     mic_toggled = Signal()
@@ -516,18 +664,37 @@ class SleekGlassDrawer(QWidget):
     settings_requested = Signal()
 
     SAMPLES = [
-        ("일정 · 회의록", "내일 오후 3시에 팀 디자인 미팅 일정 잡아주고 회의록 템플릿도 만들어줘"),
-        ("메일 초안", "김팀장에게 오늘 배포 완료했다고 메일 초안 보내줘"),
-        ("지출 기록", "오늘 점심 식사 1만 5천원 결제 가계부 시트에 기록해줘"),
-        ("긴급 장애", "긴급! 결제 서버 오류 발생해서 바로 장애 대응 회의록 정리해줘"),
+        ("유튜브", "유튜브 켜줘"),
+        ("일정", "내일 오후 3시에 팀 디자인 미팅 일정 잡아줘"),
+        ("타이머", "10분 타이머 맞춰줘"),
+        ("지출 조회", "오늘 지출 얼마야?"),
     ]
+
+    PILL_STYLE = (
+        "color: {fg}; background: {bg}; border: 1px solid {border}; border-radius: 9px; "
+        "padding: 2px 8px; font-size: 10px; font-weight: 700;"
+    )
 
     def __init__(self):
         super().__init__()
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
-        self.setFixedWidth(388)
+        self.setFixedWidth(396)
+        self.visual_state = "standby"
+        self._action_buttons: dict[str, QPushButton] = {}
+        self._fade = QPropertyAnimation(self, b"windowOpacity", self)
+        self._fade.setDuration(DRAWER_FADE_MS)
+        self._fade.setEasingCurve(QEasingCurve.OutCubic)
         self._build_ui()
+
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt override
+        # Soft fade-in every time the drawer opens.
+        self._fade.stop()
+        self.setWindowOpacity(0.0)
+        self._fade.setStartValue(0.0)
+        self._fade.setEndValue(1.0)
+        self._fade.start()
+        super().showEvent(event)
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
@@ -538,37 +705,40 @@ class SleekGlassDrawer(QWidget):
         self.container.setStyleSheet(
             """
             #glassShell {
-                background-color: rgba(15, 19, 28, 240);
-                border: 1px solid rgba(255, 255, 255, 26);
-                border-radius: 20px;
+                background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                    stop:0 rgba(22, 32, 52, 236), stop:0.08 rgba(12, 18, 32, 234),
+                    stop:1 rgba(9, 14, 26, 232));
+                border: 1px solid rgba(56, 189, 248, 65);
+                border-radius: 22px;
             }
             QLabel {
                 color: #f1f5f9;
                 font-family: 'Malgun Gothic', 'Segoe UI', sans-serif;
             }
             QLineEdit {
-                background-color: rgba(255, 255, 255, 11);
+                background-color: rgba(255, 255, 255, 9);
                 color: #f8fafc;
-                border: 1px solid rgba(255, 255, 255, 20);
-                border-radius: 12px;
+                border: 1px solid rgba(148, 163, 184, 40);
+                border-radius: 13px;
                 padding: 9px 13px;
                 font-size: 13px;
             }
             QLineEdit:focus {
-                background-color: rgba(255, 255, 255, 16);
-                border: 1px solid rgba(56, 189, 248, 180);
+                background-color: rgba(56, 189, 248, 14);
+                border: 1px solid rgba(56, 189, 248, 190);
             }
             QPushButton {
-                background-color: rgba(255, 255, 255, 12);
+                background-color: rgba(255, 255, 255, 10);
                 color: #e2e8f0;
-                border: 1px solid rgba(255, 255, 255, 18);
-                border-radius: 10px;
+                border: 1px solid rgba(148, 163, 184, 38);
+                border-radius: 11px;
                 padding: 6px 11px;
                 font-size: 12px;
                 font-weight: 600;
             }
             QPushButton:hover {
-                background-color: rgba(255, 255, 255, 24);
+                background-color: rgba(56, 189, 248, 26);
+                border: 1px solid rgba(56, 189, 248, 150);
                 color: #ffffff;
             }
             QPushButton#iconBtn {
@@ -576,65 +746,60 @@ class SleekGlassDrawer(QWidget):
                 padding: 0px;
                 font-size: 13px;
                 color: #94a3b8;
-                background-color: rgba(255, 255, 255, 8);
+                background-color: rgba(255, 255, 255, 7);
                 border: none;
             }
             QPushButton#iconBtn:hover {
-                background-color: rgba(255, 255, 255, 22);
+                background-color: rgba(56, 189, 248, 30);
                 color: #ffffff;
             }
             QPushButton#accentBtn {
-                background-color: #38bdf8;
-                color: #090d16;
+                background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #38bdf8, stop:1 #22d3ee);
+                color: #06101c;
                 border: none;
                 border-radius: 12px;
-                font-weight: 700;
+                font-weight: 800;
             }
-            QPushButton#accentBtn:hover { background-color: #7dd3fc; }
-            QProgressBar {
-                background-color: rgba(255, 255, 255, 12);
-                border: none;
-                border-radius: 2px;
-            }
-            QProgressBar::chunk {
-                background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #38bdf8, stop:1 #fb7185);
-                border-radius: 2px;
+            QPushButton#accentBtn:hover {
+                background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #7dd3fc, stop:1 #67e8f9);
+                border: 1px solid rgba(255, 255, 255, 120);
             }
             QScrollArea { background: transparent; border: none; }
+            QScrollBar:vertical { background: transparent; width: 6px; margin: 2px; }
+            QScrollBar::handle:vertical { background: rgba(148, 163, 184, 70); border-radius: 3px; min-height: 24px; }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
             """
         )
 
         shadow = QGraphicsDropShadowEffect(self.container)
-        shadow.setBlurRadius(28)
-        shadow.setOffset(0, 10)
-        shadow.setColor(QColor(0, 0, 0, 150))
+        shadow.setBlurRadius(34)
+        shadow.setOffset(0, 12)
+        shadow.setColor(QColor(2, 6, 23, 170))
         self.container.setGraphicsEffect(shadow)
 
         layout = QVBoxLayout(self.container)
-        layout.setContentsMargins(18, 16, 18, 18)
-        layout.setSpacing(12)
+        layout.setContentsMargins(18, 14, 18, 18)
+        layout.setSpacing(11)
 
-        # Minimal Header
+        # Top status bar: title + state / wake / voice pills
         header = QHBoxLayout()
-        header.setSpacing(8)
-
-        self.dot = QLabel("●")
-        self.dot.setStyleSheet("color: #38bdf8; font-size: 9px;")
-        header.addWidget(self.dot)
-
+        header.setSpacing(6)
         title = QLabel("YS AI")
-        title.setStyleSheet("color: #f8fafc; font-weight: 700; font-size: 14px; letter-spacing: 0.4px;")
+        title.setStyleSheet("color: #f8fafc; font-weight: 800; font-size: 15px; letter-spacing: 1.2px;")
         header.addWidget(title)
+        header.addSpacing(4)
 
-        self.subtitle = QLabel("음성 비서")
-        self.subtitle.setStyleSheet("color: #64748b; font-size: 12px;")
-        header.addWidget(self.subtitle)
+        self.state_pill = QLabel()
+        self.wake_pill = QLabel()
+        self.voice_pill = QLabel()
+        for pill in (self.state_pill, self.wake_pill, self.voice_pill):
+            header.addWidget(pill)
         header.addStretch()
 
         cfg_btn = QPushButton("⚙")
         cfg_btn.setObjectName("iconBtn")
         cfg_btn.setFixedSize(28, 28)
-        cfg_btn.setToolTip("마이크 및 엔진 설정")
+        cfg_btn.setToolTip("마이크 · 엔진 · 목소리 설정")
         cfg_btn.clicked.connect(self.settings_requested.emit)
         header.addWidget(cfg_btn)
 
@@ -646,24 +811,29 @@ class SleekGlassDrawer(QWidget):
         header.addWidget(hide_btn)
         layout.addLayout(header)
 
-        # Status + live mic volume bar
+        # Thin luminous divider
+        divider = QFrame()
+        divider.setFixedHeight(1)
+        divider.setStyleSheet(
+            "background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 rgba(56,189,248,0), "
+            "stop:0.5 rgba(56,189,248,110), stop:1 rgba(56,189,248,0)); border: none;"
+        )
+        layout.addWidget(divider)
+
+        # Status line + live spectrum
         self.status_label = QLabel("오브를 클릭해 말씀하거나 아래에 입력하세요")
         self.status_label.setStyleSheet("color: #94a3b8; font-size: 12px;")
         self.status_label.setWordWrap(True)
         layout.addWidget(self.status_label)
 
-        self.level_bar = QProgressBar()
-        self.level_bar.setRange(0, 100)
-        self.level_bar.setValue(0)
-        self.level_bar.setTextVisible(False)
-        self.level_bar.setFixedHeight(4)
-        layout.addWidget(self.level_bar)
+        self.spectrum = SpectrumVisualizer()
+        layout.addWidget(self.spectrum)
 
         # Input row
         input_row = QHBoxLayout()
         input_row.setSpacing(8)
         self.input_box = QLineEdit()
-        self.input_box.setPlaceholderText("명령 입력 후 Enter…")
+        self.input_box.setPlaceholderText("명령 입력 후 Enter…  예) 유튜브 켜줘")
         self.input_box.returnPressed.connect(self._submit_text)
         input_row.addWidget(self.input_box, 1)
 
@@ -681,34 +851,68 @@ class SleekGlassDrawer(QWidget):
         input_row.addWidget(send_btn)
         layout.addLayout(input_row)
 
-        # Quick command pills
+        # Quick command chips
         chips_row = QHBoxLayout()
         chips_row.setSpacing(6)
         for label, sample_text in self.SAMPLES:
             chip = QPushButton(label)
+            chip.setToolTip(sample_text)
             chip.setStyleSheet(
-                "QPushButton { font-size: 11px; padding: 5px 9px; color: #94a3b8; "
-                "background: rgba(255,255,255,8); border: 1px solid rgba(255,255,255,14); border-radius: 14px; }"
-                "QPushButton:hover { color: #f8fafc; background: rgba(255,255,255,20); }"
+                "QPushButton { font-size: 11px; padding: 5px 10px; color: #94a3b8; "
+                "background: rgba(255,255,255,6); border: 1px solid rgba(148,163,184,30); border-radius: 13px; }"
+                "QPushButton:hover { color: #f0f9ff; background: rgba(56,189,248,24); "
+                "border: 1px solid rgba(56,189,248,140); }"
             )
             chip.clicked.connect(lambda _=False, t=sample_text: self._trigger_sample(t))
             chips_row.addWidget(chip)
+        chips_row.addStretch()
         layout.addLayout(chips_row)
 
-        # Scrollable Judgment Result Area
+        # Conversation & action cards
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
-        self.scroll.setMaximumHeight(300)
+        self.scroll.setMaximumHeight(320)
         self.result_host = QWidget()
         self.result_host.setStyleSheet("background: transparent;")
         self.result_layout = QVBoxLayout(self.result_host)
-        self.result_layout.setContentsMargins(0, 2, 0, 2)
+        self.result_layout.setContentsMargins(0, 2, 2, 2)
         self.result_layout.setSpacing(10)
         self.scroll.setWidget(self.result_host)
         layout.addWidget(self.scroll)
 
+        self.set_visual_state("standby")
+        self.set_wake_pill(False)
+        self.set_voice_pill(DEFAULT_TTS_VOICE)
         self._show_empty()
         outer.addWidget(self.container)
+
+    # ------------------------------------------------------------------ pills / state
+
+    def _pill(self, label: QLabel, text: str, color: QColor, active: bool = True) -> None:
+        r, g, b = color.red(), color.green(), color.blue()
+        label.setText(text)
+        label.setStyleSheet(
+            self.PILL_STYLE.format(
+                fg=color.name() if active else "#64748b",
+                bg=f"rgba({r},{g},{b},{28 if active else 8})",
+                border=f"rgba({r},{g},{b},{110 if active else 30})",
+            )
+        )
+
+    def set_visual_state(self, state: str) -> None:
+        self.visual_state = state if state in THEME_COLORS else "standby"
+        c1, _ = theme_colors(self.visual_state)
+        self._pill(self.state_pill, f"● {STATE_LABELS[self.visual_state]}", c1)
+        self.spectrum.set_state(self.visual_state)
+
+    def set_wake_pill(self, enabled: bool) -> None:
+        self._pill(self.wake_pill, "호출어 ON" if enabled else "호출어 OFF", QColor("#34D399"), enabled)
+
+    def set_voice_pill(self, voice: str) -> None:
+        key = resolve_tts_voice(voice)
+        self._pill(self.voice_pill, f"음성: {TTS_VOICE_LABELS[key]}", QColor("#C084FC"))
+
+    # ------------------------------------------------------------------ input / status
 
     def _submit_text(self) -> None:
         text = self.input_box.text().strip()
@@ -720,21 +924,24 @@ class SleekGlassDrawer(QWidget):
         self.command_submitted.emit(text)
 
     def set_audio_level(self, level: float) -> None:
-        self.level_bar.setValue(int(max(0, min(100, level * 100))))
+        self.spectrum.set_level(level)
 
     def set_status(self, text: str, is_listening: bool = False) -> None:
         self.status_label.setText(text)
-        self.dot.setStyleSheet(f"color: {'#fb7185' if is_listening else '#38bdf8'}; font-size: 9px;")
         self.mic_btn.setText("중지" if is_listening else "음성")
         if is_listening:
             self.mic_btn.setStyleSheet(
-                "background-color: rgba(251, 113, 133, 45); border: 1px solid #fb7185; color: #ffe4e6; border-radius: 12px;"
+                "background-color: rgba(34, 211, 238, 40); border: 1px solid #22d3ee; "
+                "color: #ecfeff; border-radius: 11px;"
             )
         else:
             self.mic_btn.setStyleSheet("")
-            self.level_bar.setValue(0)
+            self.spectrum.set_level(0.0)
+
+    # ------------------------------------------------------------------ cards
 
     def _clear_results(self) -> None:
+        self._action_buttons = {}
         while self.result_layout.count():
             item = self.result_layout.takeAt(0)
             w = item.widget()
@@ -743,56 +950,102 @@ class SleekGlassDrawer(QWidget):
 
     def _show_empty(self) -> None:
         self._clear_results()
-        lbl = QLabel("말씀하신 내용을 분석해 요약과 실행 카드를 보여드립니다.")
+        lbl = QLabel("말씀하신 내용을 분석해 요약과 실행 카드를 보여드립니다.\n'유튜브 켜줘', '오늘 지출 얼마야?'처럼 말해 보세요.")
         lbl.setWordWrap(True)
-        lbl.setStyleSheet("color: #64748b; font-size: 12px; padding: 12px 2px;")
+        lbl.setStyleSheet("color: #64748b; font-size: 12px; padding: 12px 2px; line-height: 150%;")
         self.result_layout.addWidget(lbl)
 
-    def show_judgment(self, result: dict[str, Any]) -> None:
+    @staticmethod
+    def _style_done(btn: QPushButton, ok: bool = True) -> None:
+        btn.setEnabled(False)
+        if ok:
+            btn.setText("완료")
+            btn.setStyleSheet(
+                "background: rgba(16,185,129,32); border: 1px solid rgba(52,211,153,130); "
+                "color: #6ee7b7; border-radius: 10px; font-weight: 700;"
+            )
+        else:
+            btn.setText("실패")
+            btn.setStyleSheet(
+                "background: rgba(244,63,94,28); border: 1px solid rgba(251,113,133,130); "
+                "color: #fda4af; border-radius: 10px; font-weight: 700;"
+            )
+
+    def mark_action_result(self, action_id: str, ok: bool) -> None:
+        btn = self._action_buttons.get(action_id)
+        if btn is not None:
+            self._style_done(btn, ok)
+
+    def show_judgment(self, result: dict[str, Any], executed_ids: set[str] | None = None) -> None:
         self._clear_results()
+        executed_ids = executed_ids or set()
+        accent, _ = theme_colors("analyzing" if result.get("actions") else "standby")
 
         intent_lbl = result.get("intentLabel", result.get("intent", ""))
         urgency_lbl = result.get("urgencyLabel", result.get("urgency", ""))
         conf_pct = int(round(float(result.get("confidence", 0.85)) * 100))
 
-        # Summary card
+        # User utterance capsule (right aligned, like a chat bubble)
+        transcript = (result.get("transcript") or "").strip()
+        if transcript:
+            row = QHBoxLayout()
+            row.addStretch()
+            bubble = QLabel(transcript)
+            bubble.setWordWrap(len(transcript) > 22)  # short commands stay on one line
+            bubble.setMaximumWidth(290)
+            bubble.setStyleSheet(
+                "color: #e0f2fe; background: rgba(56, 189, 248, 30); border: 1px solid rgba(56, 189, 248, 70); "
+                "border-radius: 14px; padding: 7px 12px; font-size: 12px;"
+            )
+            row.addWidget(bubble)
+            holder = QWidget()
+            holder.setStyleSheet("background: transparent;")
+            holder.setLayout(row)
+            row.setContentsMargins(0, 0, 0, 0)
+            self.result_layout.addWidget(holder)
+
+        # AI response card
         summary_card = QFrame()
         summary_card.setStyleSheet(
-            "QFrame { background: rgba(255, 255, 255, 8); border: 1px solid rgba(255, 255, 255, 16); border-radius: 14px; }"
+            "QFrame { background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(255,255,255,12), "
+            "stop:1 rgba(255,255,255,5)); border: 1px solid rgba(148, 163, 184, 36); border-radius: 15px; }"
         )
         sc_layout = QVBoxLayout(summary_card)
-        sc_layout.setContentsMargins(14, 12, 14, 12)
-        sc_layout.setSpacing(6)
+        sc_layout.setContentsMargins(14, 12, 14, 13)
+        sc_layout.setSpacing(7)
 
         meta_row = QHBoxLayout()
         pill = QLabel(f"{intent_lbl} · {urgency_lbl}")
         pill.setStyleSheet(
-            "color: #38bdf8; background: rgba(56, 189, 248, 22); border: none; "
-            "border-radius: 8px; padding: 2px 8px; font-size: 11px; font-weight: 700;"
+            f"color: {accent.name()}; background: rgba({accent.red()},{accent.green()},{accent.blue()},26); "
+            "border: none; border-radius: 8px; padding: 2px 8px; font-size: 11px; font-weight: 700;"
         )
         meta_row.addWidget(pill)
         meta_row.addStretch()
-        conf = QLabel(f"{conf_pct}%")
+        conf = QLabel(f"신뢰도 {conf_pct}%")
         conf.setStyleSheet("color: #64748b; font-size: 11px; border: none; background: transparent;")
         meta_row.addWidget(conf)
         sc_layout.addLayout(meta_row)
 
-        summary = QLabel(result.get("summary", ""))
-        summary.setWordWrap(True)
-        summary.setStyleSheet("color: #f8fafc; font-size: 13px; font-weight: 700; border: none; background: transparent;")
-        sc_layout.addWidget(summary)
-
         reply = QLabel(result.get("reply_text", ""))
         reply.setWordWrap(True)
-        reply.setStyleSheet("color: #cbd5e1; font-size: 12px; border: none; background: transparent;")
+        reply.setStyleSheet(
+            "color: #f1f5f9; font-size: 13px; font-weight: 600; border: none; background: transparent; "
+            "line-height: 155%;"
+        )
         sc_layout.addWidget(reply)
 
+        summary = QLabel(result.get("summary", ""))
+        summary.setWordWrap(True)
+        summary.setStyleSheet("color: #94a3b8; font-size: 11px; border: none; background: transparent;")
+        sc_layout.addWidget(summary)
         self.result_layout.addWidget(summary_card)
 
         for action in result.get("actions", []):
             card = QFrame()
             card.setStyleSheet(
-                "QFrame { background: rgba(255, 255, 255, 6); border: 1px solid rgba(255, 255, 255, 14); border-radius: 12px; }"
+                "QFrame { background: rgba(255, 255, 255, 5); border: 1px solid rgba(148, 163, 184, 28); "
+                "border-radius: 13px; } QFrame:hover { border: 1px solid rgba(56, 189, 248, 110); }"
             )
             card_layout = QHBoxLayout(card)
             card_layout.setContentsMargins(12, 10, 12, 10)
@@ -801,10 +1054,12 @@ class SleekGlassDrawer(QWidget):
             info = QVBoxLayout()
             info.setSpacing(2)
             p_lbl = QLabel(action.get("plugin", "ACTION"))
-            p_lbl.setStyleSheet("color: #7dd3fc; font-size: 10px; font-weight: 600; border: none; background: transparent;")
+            p_lbl.setStyleSheet("color: #7dd3fc; font-size: 10px; font-weight: 700; border: none; background: transparent;")
             t_lbl = QLabel(action.get("title", "작업"))
+            t_lbl.setWordWrap(True)
             t_lbl.setStyleSheet("color: #f8fafc; font-size: 12px; font-weight: 600; border: none; background: transparent;")
             d_lbl = QLabel(action.get("detail", ""))
+            d_lbl.setWordWrap(True)
             d_lbl.setStyleSheet("color: #64748b; font-size: 11px; border: none; background: transparent;")
             info.addWidget(p_lbl)
             info.addWidget(t_lbl)
@@ -813,18 +1068,18 @@ class SleekGlassDrawer(QWidget):
 
             run_btn = QPushButton("실행")
             run_btn.setObjectName("accentBtn")
-            run_btn.setFixedSize(56, 30)
+            run_btn.setFixedSize(58, 30)
+            action_id = str(action.get("id") or id(action))
+            self._action_buttons[action_id] = run_btn
+            if action_id in executed_ids:
+                self._style_done(run_btn)  # already executed automatically
+            else:
 
-            def _on_click(_=False, act=action, btn=run_btn):
-                btn.setText("완료")
-                btn.setEnabled(False)
-                btn.setStyleSheet(
-                    "background: rgba(16,185,129,35); border: 1px solid rgba(16,185,129,120); "
-                    "color: #6ee7b7; border-radius: 10px; font-weight: 600;"
-                )
-                self.action_triggered.emit(act)
+                def _on_click(_=False, act=action, btn=run_btn):
+                    self._style_done(btn)
+                    self.action_triggered.emit(act)
 
-            run_btn.clicked.connect(_on_click)
+                run_btn.clicked.connect(_on_click)
             card_layout.addWidget(run_btn)
             self.result_layout.addWidget(card)
 
@@ -843,9 +1098,13 @@ class JarvisOverlayApp(QWidget):
         self.config = load_config(self.storage)
         self.signals = WorkerSignals()
 
-        self.mode = "standby"  # standby | listening | analyzing
+        self.mode = "standby"  # standby | listening | analyzing | wake (background capture)
+        self._speaking = False  # TTS playing (drives the "speaking" theme)
         self.t = 0.0
         self.halo_angle = 0.0
+        self.ring_angle = 0.0  # outer tick ring, slow clockwise
+        self.arc_angle = 0.0  # middle neon arcs, counter-clockwise
+        self._visual_state = "standby"
         self.audio_level = 0.0
         self.target_audio_level = 0.0
         self._hovered = False
@@ -871,6 +1130,7 @@ class JarvisOverlayApp(QWidget):
         self.drawer.mic_toggled.connect(self.toggle_listening)
         self.drawer.action_triggered.connect(self.execute_action)
         self.drawer.settings_requested.connect(self.open_settings)
+        self.drawer.set_voice_pill(self.config.get("ttsVoice", DEFAULT_TTS_VOICE))
 
         self.signals.audio_level.connect(self._on_audio_level)
         self.signals.status_text.connect(self._on_status_text)
@@ -895,6 +1155,7 @@ class JarvisOverlayApp(QWidget):
         #   "command" = one follow-up command capture after an offline (openWakeWord) detection
         self._offline_disabled = False  # set when the offline engine failed at runtime
         self.wake_sm = self._build_wake_machine()
+        self.drawer.set_wake_pill(self._wake_enabled())
         self.offline_listener: OfflineWakeListener | None = None
         self._listen_source = "manual"
         self._pending_manual_listen = False
@@ -1058,6 +1319,7 @@ class JarvisOverlayApp(QWidget):
         action = getattr(self, "a_wake_tray", None)
         if action is not None:
             action.setText(self._wake_menu_text())
+        self.drawer.set_wake_pill(self._wake_enabled())
 
     def _schedule_wake_listen(self, delay_ms: int = WAKE_RELISTEN_DELAY_MS) -> None:
         if self._wake_enabled():
@@ -1126,10 +1388,12 @@ class JarvisOverlayApp(QWidget):
         QApplication.beep()
 
     def _on_tts_started(self) -> None:
+        self._speaking = True
         self._pause_offline_listener()
         self.wake_sm.on_tts_start()
 
     def _on_tts_finished(self) -> None:
+        self._speaking = False
         if self.wake_sm.state == AssistantState.SPEAKING:
             self.wake_sm.on_tts_end()
         self._schedule_wake_listen()
@@ -1286,23 +1550,26 @@ class JarvisOverlayApp(QWidget):
         if tray is not None:
             tray.showMessage("YS AI 타이머", message, QSystemTrayIcon.Information, 8000)
         QApplication.beep()
-        if self.config.get("ttsEnabled", True):
-            speak_text_async(
-                message,
-                on_start=self.signals.tts_started.emit,
-                on_end=self.signals.tts_finished.emit,
-            )
+        self._speak_result(message)
+
+    def _speak(self, text: str) -> bool:
+        """Speak through the echo-guarded TTS path with the chosen voice. False if TTS is off."""
+        if not (self.config.get("ttsEnabled", True) and (text or "").strip()):
+            return False
+        speak_text_async(
+            text,
+            voice=resolve_tts_voice(self.config.get("ttsVoice")),
+            on_start=self.signals.tts_started.emit,
+            on_end=self.signals.tts_finished.emit,
+        )
+        return True
 
     def _speak_result(self, message: str) -> None:
-        """Read out query answers etc. through the same TTS echo-guarded path."""
-        if self.config.get("ttsEnabled", True) and message:
-            speak_text_async(
-                message,
-                on_start=self.signals.tts_started.emit,
-                on_end=self.signals.tts_finished.emit,
-            )
+        """Read out query answers, timer alerts etc. through the same TTS path."""
+        self._speak(message)
 
-    def execute_action(self, action: dict[str, Any]) -> None:
+    def execute_action(self, action: dict[str, Any], speak: bool = True) -> dict[str, Any]:
+        """Run one action. ``speak=False`` lets the caller decide what to read out."""
         action_type = action.get("type")
         payload = action.get("payload") or {}
         if action_type in DESKTOP_ACTION_TYPES:
@@ -1319,9 +1586,10 @@ class JarvisOverlayApp(QWidget):
                 result = {"ok": False, "message": f"실행 오류: {exc}"}
             message = result.get("message", "")
             self.drawer.set_status(message if result.get("ok") else f"실행 실패: {message}")
-            if result.get("ok") and action_type == "query_history":
+            if speak and result.get("ok") and action_type == "query_history":
                 self._speak_result(message)
-            return
+            return result
+        result: dict[str, Any] = {"ok": True, "message": ""}
         try:
             if action_type == "doc_create":
                 saved = self.storage.save_markdown_note(
@@ -1352,6 +1620,8 @@ class JarvisOverlayApp(QWidget):
         except Exception as exc:
             logger.exception("액션 실행 오류 (type=%s)", action_type)
             self.drawer.set_status(f"실행 오류: {exc}")
+            result = {"ok": False, "message": f"실행 오류: {exc}"}
+        return result
 
     def open_settings(self) -> None:
         dlg = SettingsDialog(self.config, self)
@@ -1362,6 +1632,7 @@ class JarvisOverlayApp(QWidget):
             self._offline_disabled = False  # let a newly chosen/installed engine be retried
             self._rebuild_wake_machine()
             self._update_wake_tray_text()
+            self.drawer.set_voice_pill(self.config.get("ttsVoice", DEFAULT_TTS_VOICE))
             if was_enabled and not self._wake_enabled() and self._listen_source in ("wake", "command"):
                 if self.recorder.is_recording:
                     self.recorder.stop()
@@ -1391,17 +1662,23 @@ class JarvisOverlayApp(QWidget):
         self.mode = "standby"
         self._note_wake_success()
         self.wake_sm.finish_processing(has_tts=False)
-        self.drawer.show_judgment(result)
+
+        # Safe commands (site open / web search / history query) run right away.
+        auto_actions = auto_executable_actions(result, bool(self.config.get("autoExecuteSafeCommands", True)))
+        executed_ids = {str(a.get("id") or id(a)) for a in auto_actions}
+        self.drawer.show_judgment(result, executed_ids)
         self.drawer.set_status("판단이 완료되었습니다")
         self._dock_drawer()
-        reply = (result.get("reply_text") or "").strip()
-        if self.config.get("ttsEnabled", True) and reply:
-            speak_text_async(
-                reply,
-                on_start=self.signals.tts_started.emit,
-                on_end=self.signals.tts_finished.emit,
-            )
-        else:
+
+        spoken = (result.get("reply_text") or "").strip()
+        for action in auto_actions:
+            outcome = self.execute_action(action, speak=False)
+            self.drawer.mark_action_result(str(action.get("id") or id(action)), bool(outcome.get("ok")))
+            if not outcome.get("ok"):
+                spoken = outcome.get("message") or spoken
+            elif action.get("type") == "query_history" and outcome.get("message"):
+                spoken = outcome["message"]  # read the answer instead of "찾아볼게요"
+        if not self._speak(spoken):
             self._schedule_wake_listen()
 
     def _on_error_text(self, msg: str) -> None:
@@ -1448,9 +1725,18 @@ class JarvisOverlayApp(QWidget):
         self._schedule_wake_listen()
 
     def _tick_animation(self) -> None:
-        speed = 2.4 if self.mode == "listening" else (3.0 if self.mode == "analyzing" else 1.0)
+        state = visual_state(self.mode, self._speaking)
+        if state != self._visual_state:
+            self._visual_state = state
+            self.drawer.set_visual_state(state)
+        speed = {"listening": 2.4, "analyzing": 3.0, "speaking": 1.6}.get(state, 1.0)
         self.t += 0.045 * speed
         self.halo_angle = (self.halo_angle + 0.9 * speed) % 360.0
+        self.ring_angle = (self.ring_angle + 0.35 * speed) % 360.0
+        arc_speed = 4.2 if state == "analyzing" else 1.3 * speed  # arcs accelerate while analyzing
+        self.arc_angle = (self.arc_angle - arc_speed) % 360.0
+        if self.mode != "listening":
+            self.target_audio_level = 0.0
         self.audio_level += (self.target_audio_level - self.audio_level) * 0.22
 
         if not self._dragging and not self.drawer.isVisible():
@@ -1479,117 +1765,136 @@ class JarvisOverlayApp(QWidget):
         self._hovered = False
 
     def paintEvent(self, _event) -> None:
+        """3-layer telemetry orb: outer tick ring (cw), neon arc ring (ccw), glass core + ripples."""
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
 
         w, h = self.width(), self.height()
         cx, cy = w / 2.0, h / 2.0
-        energy = self.audio_level if self.mode == "listening" else (0.35 if self.mode == "analyzing" else 0.08)
-
-        if self.mode == "listening":
-            c1, c2 = QColor(251, 113, 133), QColor(251, 191, 36)
-        elif self.mode == "analyzing":
-            c1, c2 = QColor(129, 140, 248), QColor(56, 189, 248)
+        state = self._visual_state
+        c1, c2 = theme_colors(state)
+        if state == "listening":
+            energy = max(0.15, self.audio_level)
+        elif state == "analyzing":
+            energy = 0.45
+        elif state == "speaking":
+            energy = 0.3 + 0.25 * abs(math.sin(self.t * 1.8))  # breathing pulse
         else:
-            c1, c2 = QColor(56, 189, 248), QColor(125, 211, 252)
+            energy = 0.08
+        hover = 1.5 if self._hovered else 0.0
+        core_r = 34.0 + hover + energy * 4.0
 
-        sphere_r = 42.0 + (2.0 if self._hovered else 0.0) + energy * 4.0
+        def rgba(c: QColor, a: float) -> QColor:
+            return QColor(c.red(), c.green(), c.blue(), int(max(0, min(255, a))))
 
-        # Soft diffused ambient aura
-        aura = QRadialGradient(cx, cy, sphere_r + 22.0)
-        aura.setColorAt(0.0, QColor(c1.red(), c1.green(), c1.blue(), int(70 + energy * 75)))
-        aura.setColorAt(0.6, QColor(c1.red(), c1.green(), c1.blue(), int(22 + energy * 30)))
+        # Ambient aura
+        aura_r = core_r + 30.0
+        aura = QRadialGradient(cx, cy, aura_r)
+        aura.setColorAt(0.0, rgba(c1, 70 + energy * 80))
+        aura.setColorAt(0.55, rgba(c1, 20 + energy * 34))
         aura.setColorAt(1.0, QColor(0, 0, 0, 0))
-        painter.setBrush(aura)
         painter.setPen(Qt.NoPen)
-        painter.drawEllipse(QRectF(cx - sphere_r - 22, cy - sphere_r - 22, (sphere_r + 22) * 2, (sphere_r + 22) * 2))
+        painter.setBrush(aura)
+        painter.drawEllipse(QRectF(cx - aura_r, cy - aura_r, aura_r * 2, aura_r * 2))
 
-        # Subtle precision 1px orbital halo
+        # Layer 1: outer tick ring (36 ticks, slow clockwise; every 9th tick is a major mark)
         painter.save()
         painter.translate(cx, cy)
-        painter.rotate(self.halo_angle)
-        halo_r = sphere_r + 7.5
-        halo_pen = QPen(QColor(c2.red(), c2.green(), c2.blue(), 110), 1.2)
-        halo_pen.setCapStyle(Qt.RoundCap)
-        painter.setPen(halo_pen)
-        painter.setBrush(Qt.NoBrush)
-        painter.drawArc(QRectF(-halo_r, -halo_r, halo_r * 2, halo_r * 2), 20 * 16, 110 * 16)
-        painter.drawArc(QRectF(-halo_r, -halo_r, halo_r * 2, halo_r * 2), 200 * 16, 95 * 16)
+        painter.rotate(self.ring_angle)
+        outer_r = 61.0
+        for i in range(36):
+            major = i % 9 == 0
+            length = 6.0 if major else 3.2
+            alpha = (200 if major else 95) * (0.75 + 0.25 * math.sin(self.t * 1.3 + i * 0.5))
+            tick_pen = QPen(rgba(c2, alpha), 1.6 if major else 1.0)
+            tick_pen.setCapStyle(Qt.RoundCap)
+            painter.setPen(tick_pen)
+            painter.drawLine(QPointF(0, -outer_r), QPointF(0, -outer_r + length))
+            painter.rotate(10.0)
         painter.restore()
 
-        # Smoked obsidian glass sphere
-        clip = QPainterPath()
-        clip.addEllipse(QRectF(cx - sphere_r, cy - sphere_r, sphere_r * 2, sphere_r * 2))
+        # Layer 2: asymmetric neon arcs (counter-clockwise, faster while analyzing)
+        painter.save()
+        painter.translate(cx, cy)
+        painter.rotate(self.arc_angle)
+        arc_r = 50.0 + energy * 2.0
+        arc_rect = QRectF(-arc_r, -arc_r, arc_r * 2, arc_r * 2)
+        for start, span, width, col, alpha in (
+            (15, 118, 2.4, c1, 235),
+            (200, 64, 1.8, c2, 200),
+            (300, 22, 1.4, c2, 140),
+        ):
+            arc_pen = QPen(rgba(col, alpha), width)
+            arc_pen.setCapStyle(Qt.RoundCap)
+            painter.setPen(arc_pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawArc(arc_rect, int(start * 16), int(span * 16))
+        # soft glow under the main arc
+        glow_pen = QPen(rgba(c1, 55), 6.0)
+        glow_pen.setCapStyle(Qt.RoundCap)
+        painter.setPen(glow_pen)
+        painter.drawArc(arc_rect, 15 * 16, 118 * 16)
+        painter.restore()
 
-        base_grad = QRadialGradient(cx - sphere_r * 0.28, cy - sphere_r * 0.32, sphere_r * 1.45)
-        base_grad.setColorAt(0.0, QColor(34, 46, 68, 245))
-        base_grad.setColorAt(0.55, QColor(14, 20, 32, 248))
-        base_grad.setColorAt(1.0, QColor(8, 12, 20, 252))
-        painter.setBrush(base_grad)
+        # Layer 3: layered glass core
+        core_rect = QRectF(cx - core_r, cy - core_r, core_r * 2, core_r * 2)
+        clip = QPainterPath()
+        clip.addEllipse(core_rect)
+        base = QRadialGradient(cx - core_r * 0.3, cy - core_r * 0.35, core_r * 1.5)
+        base.setColorAt(0.0, QColor(30, 44, 70, 248))
+        base.setColorAt(0.5, QColor(12, 19, 34, 250))
+        base.setColorAt(1.0, QColor(6, 10, 20, 252))
         painter.setPen(Qt.NoPen)
+        painter.setBrush(base)
         painter.drawPath(clip)
 
-        # Fluid overlapping plasma wave ribbons clipped inside sphere
         painter.save()
         painter.setClipPath(clip)
-        for layer, (amp, freq, phase_mul, alpha, col) in enumerate(
-            [
-                (10.0 + energy * 14.0, 0.065, 1.0, 95, c1),
-                (7.5 + energy * 12.0, 0.085, -1.35, 85, c2),
-                (5.5 + energy * 10.0, 0.11, 1.8, 70, QColor(255, 255, 255)),
-            ]
-        ):
-            wave_path = QPainterPath()
-            start_x = cx - sphere_r - 2
-            end_x = cx + sphere_r + 2
-            base_y = cy + 6.0 - layer * 4.0
-            wave_path.moveTo(start_x, cy + sphere_r + 4)
-            step = 3
-            x = start_x
-            while x <= end_x:
-                y = base_y + math.sin((x - cx) * freq + self.t * phase_mul + layer * 1.4) * amp
-                wave_path.lineTo(x, y)
-                x += step
-            wave_path.lineTo(end_x, cy + sphere_r + 4)
-            wave_path.closeSubpath()
-
-            wg = QLinearGradient(cx, cy - sphere_r, cx, cy + sphere_r)
-            wg.setColorAt(0.0, QColor(col.red(), col.green(), col.blue(), alpha))
-            wg.setColorAt(1.0, QColor(col.red(), col.green(), col.blue(), 12))
-            painter.setBrush(wg)
-            painter.setPen(Qt.NoPen)
-            painter.drawPath(wave_path)
-
-        # Top-left glass specular highlight
-        spec = QRadialGradient(cx - sphere_r * 0.35, cy - sphere_r * 0.42, sphere_r * 0.65)
-        spec.setColorAt(0.0, QColor(255, 255, 255, 65))
+        # inner energy glow
+        inner = QRadialGradient(cx, cy + core_r * 0.15, core_r * 1.05)
+        inner.setColorAt(0.0, rgba(c1, 120 + energy * 100))
+        inner.setColorAt(0.45, rgba(c2, 40 + energy * 50))
+        inner.setColorAt(1.0, QColor(0, 0, 0, 0))
+        painter.setBrush(inner)
+        painter.drawEllipse(core_rect)
+        # audio-reactive ripples expanding from the centre
+        painter.setBrush(Qt.NoBrush)
+        for k in range(3):
+            phase = (self.t * (0.55 + energy) + k / 3.0) % 1.0
+            rr = 6.0 + phase * core_r * (0.9 + energy * 0.3)
+            painter.setPen(QPen(rgba(c2, (1.0 - phase) * (90 + energy * 140)), 1.3))
+            painter.drawEllipse(QRectF(cx - rr, cy - rr, rr * 2, rr * 2))
+        # specular highlight
+        spec = QRadialGradient(cx - core_r * 0.38, cy - core_r * 0.45, core_r * 0.7)
+        spec.setColorAt(0.0, QColor(255, 255, 255, 70))
         spec.setColorAt(1.0, QColor(255, 255, 255, 0))
+        painter.setPen(Qt.NoPen)
         painter.setBrush(spec)
-        painter.drawEllipse(QRectF(cx - sphere_r, cy - sphere_r, sphere_r * 2, sphere_r * 2))
+        painter.drawEllipse(core_rect)
         painter.restore()
 
-        # Crisp 1px glass rim border
+        # Glass rim
         painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(QColor(255, 255, 255, 58 if self._hovered else 38), 1.2))
-        painter.drawEllipse(QRectF(cx - sphere_r, cy - sphere_r, sphere_r * 2, sphere_r * 2))
+        painter.setPen(QPen(rgba(c2, 120 if self._hovered else 80), 1.2))
+        painter.drawEllipse(core_rect)
 
-        # Minimal 5-bar centered voice glyph (clean, no cheesy text)
-        bar_offsets = [-12, -6, 0, 6, 12]
-        for idx, ox in enumerate(bar_offsets):
+        # Centre glyph: 5 bars that follow the voice / state
+        for idx, ox in enumerate((-10, -5, 0, 5, 10)):
             center_weight = 1.0 - abs(idx - 2) * 0.25
-            if self.mode == "listening":
-                bh = 6.0 + (6.0 + 18.0 * max(0.25, self.audio_level)) * center_weight * (
+            if state == "listening":
+                bh = 5.0 + (5.0 + 16.0 * max(0.25, self.audio_level)) * center_weight * (
                     0.6 + 0.4 * abs(math.sin(self.t * 2.6 + idx * 0.9))
                 )
-            elif self.mode == "analyzing":
-                bh = 6.0 + 12.0 * abs(math.sin(self.t * 2.2 + idx * 0.7))
+            elif state == "analyzing":
+                bh = 5.0 + 11.0 * abs(math.sin(self.t * 2.2 + idx * 0.7))
+            elif state == "speaking":
+                bh = 5.0 + 10.0 * center_weight * abs(math.sin(self.t * 3.0 + idx * 0.8))
             else:
-                bh = 6.0 + 6.0 * center_weight + math.sin(self.t + idx * 0.6) * 2.0
-
-            bar_pen = QPen(QColor(248, 250, 252, 235), 2.6)
+                bh = 5.0 + 5.0 * center_weight + math.sin(self.t + idx * 0.6) * 1.6
+            bar_pen = QPen(QColor(248, 250, 252, 235), 2.4)
             bar_pen.setCapStyle(Qt.RoundCap)
             painter.setPen(bar_pen)
-            painter.drawLine(int(cx + ox), int(cy - bh / 2), int(cx + ox), int(cy + bh / 2))
+            painter.drawLine(QPointF(cx + ox, cy - bh / 2), QPointF(cx + ox, cy + bh / 2))
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.LeftButton:

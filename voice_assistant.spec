@@ -7,13 +7,17 @@ from PyInstaller.utils.hooks import collect_all
 project_root = Path(SPECPATH)
 
 sd_datas, sd_binaries, sd_hidden = collect_all("sounddevice")
+# v1.1 neural TTS: edge-tts (+ aiohttp / certifi CA bundle for its TLS websocket)
+tts_datas, tts_binaries, tts_hidden = collect_all("edge_tts")
 
 datas = [
     *sd_datas,
+    *tts_datas,
 ]
 
 binaries = [
     *sd_binaries,
+    *tts_binaries,
 ]
 
 hiddenimports = [
@@ -28,6 +32,10 @@ hiddenimports = [
     "speech_recognition",
     "numpy",
     *sd_hidden,
+    "edge_tts",
+    "aiohttp",
+    "certifi",
+    *tts_hidden,
 ]
 
 a = Analysis(

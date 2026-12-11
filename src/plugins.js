@@ -44,6 +44,27 @@ export function buildSearchUrl(query, engine = 'google') {
   return base + encodeURIComponent(String(query || '').trim()).replace(/%20/g, '+');
 }
 
+/** Same allowlist as backend ALLOWED_SITES: web_open never opens anything else. */
+export const ALLOWED_SITE_URLS = {
+  youtube: 'https://www.youtube.com',
+  naver: 'https://www.naver.com',
+  google: 'https://www.google.com',
+  gmail: 'https://mail.google.com',
+  calendar: 'https://calendar.google.com',
+  github: 'https://github.com',
+  notion: 'https://www.notion.so',
+  chatgpt: 'https://chatgpt.com',
+};
+
+/** Resolve a site key or an exact allowlisted URL to its URL, else null. */
+export function resolveAllowedSiteUrl(site) {
+  if (typeof site !== 'string') return null;
+  const value = site.trim().toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(ALLOWED_SITE_URLS, value)) return ALLOWED_SITE_URLS[value];
+  const candidate = value.replace(/\/+$/, '');
+  return Object.values(ALLOWED_SITE_URLS).find((url) => url === candidate) || null;
+}
+
 /** Actions that only the local Python backend can run (apps, timers, local records). */
 export const LOCAL_ONLY_ACTIONS = ['app_launch', 'timer_set', 'query_history'];
 
@@ -70,6 +91,16 @@ export async function executePluginAction(action, { useLocalBackend = false } = 
     const url = payload.url || buildSearchUrl(payload.query, payload.engine);
     window.open(url, '_blank', 'noopener,noreferrer');
     return { ok: true, message: '새 탭에서 검색 결과를 열었습니다.' };
+  }
+
+  if (action.type === 'web_open') {
+    // Only allowlisted homepages; a tampered payload.url is never opened.
+    const url = resolveAllowedSiteUrl(payload.site) || resolveAllowedSiteUrl(payload.url);
+    if (!url) {
+      return { ok: false, message: '허용되지 않은 사이트입니다.' };
+    }
+    window.open(url, '_blank', 'noopener,noreferrer');
+    return { ok: true, message: '새 탭에서 사이트를 열었습니다.' };
   }
 
   if (LOCAL_ONLY_ACTIONS.includes(action.type)) {
