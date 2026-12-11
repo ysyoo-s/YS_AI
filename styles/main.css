@@ -424,6 +424,54 @@ body::before {
   color: var(--text-secondary);
 }
 
+/* Wake word (Phase 2) */
+.wake-badge {
+  display: inline-block;
+  margin: 8px 0 4px;
+  padding: 4px 12px;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--cyan-line);
+  background: var(--cyan-dim);
+  color: var(--cyan-bright);
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.wake-badge.is-prompt {
+  border-color: var(--gold-accent);
+  background: var(--gold-soft);
+  color: var(--gold-accent);
+}
+
+.wake-settings {
+  border: 1px solid rgba(0, 229, 255, 0.18);
+  border-radius: var(--radius-md);
+  padding: 12px 14px;
+}
+
+.wake-settings legend {
+  padding: 0 6px;
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.wake-settings:disabled {
+  opacity: 0.55;
+}
+
+.form-field .wake-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-primary);
+}
+
+.form-range {
+  width: 100%;
+  accent-color: var(--cyan-core);
+}
+
 /* Transcript Terminal */
 .transcript-box {
   display: flex;

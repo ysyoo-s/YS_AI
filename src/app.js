@@ -27,7 +27,31 @@ const state = {
   ollamaModel: localStorage.getItem(STORAGE_KEYS.OLLAMA_MODEL) || 'gemma3',
   geminiApiKey: localStorage.getItem(STORAGE_KEYS.GEMINI_KEY) || '',
   ttsEnabled: localStorage.getItem(STORAGE_KEYS.TTS_ENABLED) !== 'false',
+  judging: false,
+  speaking: false,
+  wakeProcessing: false,
+  // Wake word (Phase 2) — settings live in the local backend (SQLite), so the
+  // feature is only available when the page is served by local_app.py.
+  wake: {
+    available: false,
+    enabled: false,
+    wakeWords: ['자비스', '헤이 자비스'],
+    sensitivity: 0.75,
+    prefixOnly: true,
+  },
 };
+
+const wakeIdleBadge = () => `호출어 대기 중 — "${state.wake.wakeWords[0] || '자비스'}"라고 불러 주세요`;
+const WAKE_PROMPT_BADGE = '호출 감지 — 명령을 말씀하세요';
+const WAKE_COMMAND_WINDOW_MS = 4500;
+const WAKE_RELISTEN_DELAY_MS = 400;
+
+let voice = null;
+let listenSource = 'manual'; // 'manual' (mic click) | 'wake' (standby loop)
+let pendingManualListen = false;
+let wakeLoopBlocked = false;
+let wakeRelistenTimer = null;
+let wakePromptTimer = null;
 
 function loadLocalHistory() {
   try {
@@ -68,6 +92,14 @@ const el = {
   geminiKeyInput: document.getElementById('gemini-key-input'),
   engineLabel: document.getElementById('engine-label'),
   toast: document.getElementById('toast'),
+  wakeToggleBtn: document.getElementById('wake-toggle-btn'),
+  wakeBadge: document.getElementById('wake-badge'),
+  wakeSettings: document.getElementById('wake-settings'),
+  wakeEnabledInput: document.getElementById('wake-enabled-input'),
+  wakeWordsInput: document.getElementById('wake-words-input'),
+  wakeSensitivityInput: document.getElementById('wake-sensitivity-input'),
+  wakeSensitivityValue: document.getElementById('wake-sensitivity-value'),
+  wakeSettingsHelp: document.getElementById('wake-settings-help'),
 };
 
 let toastTimer = null;
@@ -184,7 +216,7 @@ function renderJudgment(result) {
   const replayBtn = document.getElementById('replay-tts-btn');
   if (replayBtn) {
     replayBtn.addEventListener('click', () => {
-      speakKorean(result.reply_text);
+      speakReply(result.reply_text);
     });
   }
 
@@ -264,6 +296,191 @@ async function detectLocalBackend() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Wake word (Phase 2)
+// ---------------------------------------------------------------------------
+
+async function postJson(url, body) {
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const data = await resp.json().catch(() => ({}));
+  return { ok: resp.ok, status: resp.status, data };
+}
+
+function applyWakeConfig(data) {
+  state.wake.enabled = Boolean(data.enabled);
+  if (Array.isArray(data.wakeWords)) state.wake.wakeWords = data.wakeWords;
+  if (typeof data.sensitivity === 'number') state.wake.sensitivity = data.sensitivity;
+  if (typeof data.prefixOnly === 'boolean') state.wake.prefixOnly = data.prefixOnly;
+}
+
+async function loadWakeConfig() {
+  if (!state.localBackend) return;
+  try {
+    const resp = await fetch('/api/wake-word/config', { cache: 'no-store' });
+    if (!resp.ok) return;
+    applyWakeConfig(await resp.json());
+    state.wake.available = true;
+  } catch {
+    state.wake.available = false;
+  }
+}
+
+/** Save (partial) wake settings to the backend. Returns true on success. */
+async function saveWakeConfig(partial) {
+  try {
+    const { ok, data } = await postJson('/api/wake-word/config', partial);
+    if (!ok) {
+      showToast(data.error || '호출어 설정을 저장하지 못했습니다.');
+      return false;
+    }
+    applyWakeConfig(data);
+    updateWakeUi();
+    return true;
+  } catch (err) {
+    showToast(`호출어 설정 저장 오류: ${err.message}`);
+    return false;
+  }
+}
+
+function setWakeBadge(text, isPrompt = false) {
+  if (!el.wakeBadge) return;
+  el.wakeBadge.hidden = !text;
+  el.wakeBadge.textContent = text || '';
+  el.wakeBadge.classList.toggle('is-prompt', Boolean(isPrompt));
+}
+
+function updateWakeUi() {
+  if (el.wakeToggleBtn) {
+    el.wakeToggleBtn.hidden = !state.wake.available;
+    el.wakeToggleBtn.textContent = state.wake.enabled ? '호출어 대기: 켜짐' : '호출어 대기: 꺼짐';
+    el.wakeToggleBtn.setAttribute('aria-pressed', String(state.wake.enabled));
+  }
+  if (el.wakeSettings) {
+    el.wakeSettings.disabled = !state.wake.available;
+  }
+  if (el.wakeSettingsHelp && !state.wake.available) {
+    el.wakeSettingsHelp.textContent = '호출어 대기는 로컬 앱(local_app.py / .exe)으로 실행했을 때만 사용할 수 있습니다.';
+  }
+  setWakeBadge(state.wake.available && state.wake.enabled ? wakeIdleBadge() : '');
+}
+
+function fillWakeSettingsForm() {
+  if (!el.wakeEnabledInput) return;
+  el.wakeEnabledInput.checked = state.wake.enabled;
+  el.wakeWordsInput.value = state.wake.wakeWords.join(', ');
+  el.wakeSensitivityInput.value = String(state.wake.sensitivity);
+  el.wakeSensitivityValue.textContent = Number(state.wake.sensitivity).toFixed(2);
+}
+
+function readWakeSettingsForm() {
+  return {
+    enabled: el.wakeEnabledInput.checked,
+    wakeWords: el.wakeWordsInput.value
+      .split(',')
+      .map((w) => w.trim())
+      .filter(Boolean),
+    sensitivity: Number(el.wakeSensitivityInput.value),
+  };
+}
+
+function wakeLoopActive() {
+  return state.wake.available && state.wake.enabled && !wakeLoopBlocked && Boolean(voice);
+}
+
+function scheduleWakeListen(delayMs = WAKE_RELISTEN_DELAY_MS) {
+  clearTimeout(wakeRelistenTimer);
+  if (!wakeLoopActive()) return;
+  wakeRelistenTimer = setTimeout(() => {
+    if (!wakeLoopActive() || voice.isListening || state.judging || state.speaking || state.wakeProcessing) return;
+    listenSource = 'wake';
+    voice.start();
+  }, delayMs);
+}
+
+function stopWakeLoop() {
+  clearTimeout(wakeRelistenTimer);
+  if (voice && voice.isListening && listenSource === 'wake') {
+    voice.stop();
+  }
+}
+
+function notifyTts(event) {
+  if (!state.wake.available) return;
+  postJson('/api/wake-word/tts', { event }).catch(() => {});
+}
+
+/** Speak a reply; while speaking, the wake word loop is paused and echo is guarded. */
+let speechToken = 0;
+
+function speakReply(text) {
+  if (!text) return false;
+  const token = ++speechToken;
+  // Guard before playback starts so the mic never hears the first syllables.
+  state.speaking = true;
+  stopWakeLoop();
+  const started = speakKorean(text, {
+    onEnd: () => {
+      // speakKorean() cancels any previous utterance, whose onend/onerror fires late:
+      // only the latest utterance may release the guard.
+      if (token !== speechToken) return;
+      state.speaking = false;
+      notifyTts('end');
+      scheduleWakeListen();
+    },
+  });
+  if (started) {
+    notifyTts('start');
+  } else {
+    state.speaking = false;
+    scheduleWakeListen();
+  }
+  return started;
+}
+
+async function handleWakeTranscript(text) {
+  const speechStartedMsAgo = voice && voice.speechStartedAt ? Date.now() - voice.speechStartedAt : 0;
+  state.wakeProcessing = true;
+  let res;
+  try {
+    res = await postJson('/api/wake-word/process', { transcript: text, speechStartedMsAgo });
+  } catch (err) {
+    showToast(`호출어 처리 오류: ${err.message}`);
+    state.wakeProcessing = false;
+    scheduleWakeListen();
+    return;
+  } finally {
+    state.wakeProcessing = false;
+  }
+  if (!res.ok) {
+    showToast(res.data.error || '호출어 처리에 실패했습니다.');
+    scheduleWakeListen();
+    return;
+  }
+
+  const { action, command } = res.data;
+  if (action === 'execute_command' && command) {
+    clearTimeout(wakePromptTimer);
+    setWakeBadge('');
+    el.transcriptInput.value = command;
+    await runJudgment(command); // re-arms the loop itself (after TTS if any)
+    if (wakeLoopActive()) setWakeBadge(wakeIdleBadge());
+    return;
+  }
+  if (action === 'prompt_command') {
+    setWakeBadge(WAKE_PROMPT_BADGE, true);
+    clearTimeout(wakePromptTimer);
+    wakePromptTimer = setTimeout(() => {
+      if (wakeLoopActive()) setWakeBadge(wakeIdleBadge());
+    }, WAKE_COMMAND_WINDOW_MS);
+  }
+  // 'prompt_command' / 'ignored' -> listen again for the wake word or the command.
+  scheduleWakeListen(0);
+}
+
 async function runJudgment(text) {
   const cleaned = (text || '').trim();
   if (!cleaned) {
@@ -271,6 +488,7 @@ async function runJudgment(text) {
     return;
   }
 
+  state.judging = true;
   el.analyzeBtn.disabled = true;
   el.analyzeBtn.textContent = 'ANALYZING…';
   if (el.jarvisOrb) el.jarvisOrb.classList.add('is-analyzing');
@@ -308,14 +526,16 @@ async function runJudgment(text) {
     renderHistory();
 
     if (state.ttsEnabled) {
-      speakKorean(result.reply_text);
+      speakReply(result.reply_text);
     }
   } catch (err) {
     showToast(err.message);
   } finally {
+    state.judging = false;
     el.analyzeBtn.disabled = false;
     el.analyzeBtn.textContent = '내용 판단 실행';
     if (el.jarvisOrb) el.jarvisOrb.classList.remove('is-analyzing');
+    if (!state.speaking) scheduleWakeListen();
   }
 }
 
@@ -347,35 +567,100 @@ async function init() {
   renderHistory();
 
   await detectLocalBackend();
+  await loadWakeConfig();
+  updateWakeUi();
 
   if (!isSpeechRecognitionSupported()) {
     el.micHint.textContent =
       '현재 브라우저는 실시간 마이크 STT를 지원하지 않습니다. 텍스트 입력 또는 샘플 발화를 사용해 주세요.';
   }
 
-  const voice = new VoiceController({
+  voice = new VoiceController({
     canvas: el.waveform,
     onInterim: (text) => {
       el.transcriptInput.value = text;
     },
     onFinal: (text) => {
       el.transcriptInput.value = text;
-      runJudgment(text);
+      // Wake word OFF, or an explicit mic click: exactly the Phase 1 behaviour.
+      if (listenSource === 'wake' && wakeLoopActive()) {
+        handleWakeTranscript(text);
+      } else {
+        runJudgment(text);
+      }
     },
     onStateChange: (listening) => {
-      el.micBtn.classList.toggle('is-listening', listening);
-      if (el.jarvisOrb) el.jarvisOrb.classList.toggle('is-listening', listening);
-      el.micBtn.setAttribute('aria-pressed', String(listening));
-      el.micStatus.textContent = listening
-        ? 'LISTENING… 말씀이 끝나면 자동으로 판단합니다'
-        : '코어를 클릭해 음성 명령을 시작하세요';
+      const standby = listenSource === 'wake';
+      el.micBtn.classList.toggle('is-listening', listening && !standby);
+      if (el.jarvisOrb) el.jarvisOrb.classList.toggle('is-listening', listening && !standby);
+      el.micBtn.setAttribute('aria-pressed', String(listening && !standby));
+      if (listening && standby) {
+        el.micStatus.textContent = 'STANDBY… 호출어를 기다리고 있습니다';
+      } else {
+        el.micStatus.textContent = listening
+          ? 'LISTENING… 말씀이 끝나면 자동으로 판단합니다'
+          : '코어를 클릭해 음성 명령을 시작하세요';
+      }
     },
     onError: (msg) => {
-      showToast(msg);
+      // Standby loop errors (e.g. network hiccups) shouldn't spam toasts every few seconds.
+      if (listenSource !== 'wake') showToast(msg);
+    },
+    onSessionEnd: ({ error }) => {
+      if (error === 'not-allowed' || error === 'service-not-allowed' || error === 'start-failed') {
+        if (state.wake.enabled && !wakeLoopBlocked) {
+          wakeLoopBlocked = true;
+          showToast('마이크를 사용할 수 없어 호출어 대기를 멈췄습니다. 마이크 권한을 확인해 주세요.');
+        }
+        return;
+      }
+      if (pendingManualListen) {
+        pendingManualListen = false;
+        listenSource = 'manual';
+        voice.start();
+        return;
+      }
+      // Browsers stop recognition after silence; re-arm the standby loop.
+      if (!state.judging && !state.speaking) scheduleWakeListen();
     },
   });
 
-  el.micBtn.addEventListener('click', () => voice.toggle());
+  el.micBtn.addEventListener('click', () => {
+    if (voice.isListening && listenSource === 'wake') {
+      // Mic click during standby -> switch to an explicit manual capture.
+      clearTimeout(wakeRelistenTimer);
+      pendingManualListen = true;
+      voice.stop();
+      return;
+    }
+    clearTimeout(wakeRelistenTimer);
+    listenSource = 'manual';
+    wakeLoopBlocked = false;
+    voice.toggle();
+  });
+
+  if (el.wakeToggleBtn) {
+    el.wakeToggleBtn.addEventListener('click', async () => {
+      const next = !state.wake.enabled;
+      if (!(await saveWakeConfig({ enabled: next }))) return;
+      wakeLoopBlocked = false;
+      if (next) {
+        showToast('호출어 대기를 켰습니다. "자비스"라고 불러 보세요.');
+        scheduleWakeListen(0);
+      } else {
+        stopWakeLoop();
+        showToast('호출어 대기를 껐습니다.');
+      }
+    });
+  }
+
+  if (el.wakeSensitivityInput) {
+    el.wakeSensitivityInput.addEventListener('input', () => {
+      el.wakeSensitivityValue.textContent = Number(el.wakeSensitivityInput.value).toFixed(2);
+    });
+  }
+
+  if (wakeLoopActive()) scheduleWakeListen(600);
 
   el.analyzeBtn.addEventListener('click', () => {
     runJudgment(el.transcriptInput.value);
@@ -410,6 +695,7 @@ async function init() {
     el.engineModeSelect.value = state.engineMode;
     el.ollamaModelInput.value = state.ollamaModel;
     el.geminiKeyInput.value = state.geminiApiKey;
+    fillWakeSettingsForm();
     el.settingsModal.hidden = false;
   });
 
@@ -423,7 +709,16 @@ async function init() {
     }
   });
 
-  el.saveSettingsBtn.addEventListener('click', () => {
+  el.saveSettingsBtn.addEventListener('click', async () => {
+    if (state.wake.available) {
+      const wasEnabled = state.wake.enabled;
+      // Invalid wake words (e.g. 1 letter) keep the modal open and the old settings intact.
+      if (!(await saveWakeConfig(readWakeSettingsForm()))) return;
+      wakeLoopBlocked = false;
+      if (state.wake.enabled && !wasEnabled) scheduleWakeListen(0);
+      if (!state.wake.enabled && wasEnabled) stopWakeLoop();
+    }
+
     state.engineMode = el.engineModeSelect.value;
     state.ollamaModel = el.ollamaModelInput.value.trim() || 'gemma3';
     state.geminiApiKey = el.geminiKeyInput.value.trim();
@@ -437,7 +732,7 @@ async function init() {
     }
     updateEngineBadge();
     el.settingsModal.hidden = true;
-    showToast('판단 엔진 설정을 저장했습니다.');
+    showToast(state.wake.available ? '판단 엔진·호출어 설정을 저장했습니다.' : '판단 엔진 설정을 저장했습니다.');
   });
 }
 

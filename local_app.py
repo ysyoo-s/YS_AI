@@ -11,6 +11,7 @@ import json
 import socket
 import sys
 import threading
+import time
 import urllib.parse
 import webbrowser
 from http import HTTPStatus
@@ -20,6 +21,68 @@ from typing import Any
 
 from backend.judgment_engine import is_ollama_available, judge_utterance
 from backend.storage import LocalStorage
+from backend.wake_word import (
+    AssistantState,
+    build_wake_machine,
+    default_wake_settings,
+    normalize_wake_settings,
+)
+
+WAKE_WORD_SETTING_KEY = "wake_word"
+
+
+class WakeWordService:
+    """Thread-safe owner of one WakeWordStateMachine per server instance."""
+
+    def __init__(self, storage: LocalStorage):
+        self._storage = storage
+        self._lock = threading.Lock()
+        saved = storage.get_setting(WAKE_WORD_SETTING_KEY)
+        settings, _ = normalize_wake_settings(saved if isinstance(saved, dict) else {})
+        self._settings = settings or default_wake_settings()
+        self._machine = build_wake_machine(self._settings)
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            self._machine.check_timeout()
+            return {**self._settings, "state": self._machine.state.value}
+
+    def update(self, payload: Any) -> tuple[dict[str, Any] | None, str]:
+        with self._lock:
+            settings, error = normalize_wake_settings(payload, base=self._settings)
+            if settings is None:
+                return None, error
+            self._storage.set_setting(WAKE_WORD_SETTING_KEY, settings)
+            self._settings = settings
+            self._machine = build_wake_machine(settings)
+            return {**settings, "state": self._machine.state.value}, ""
+
+    def process(self, transcript: str, speech_started_ms_ago: float = 0.0) -> dict[str, Any]:
+        """Run one STT result through the state machine.
+
+        ``speech_started_ms_ago`` lets the client say when the user *started* speaking,
+        so STT latency does not eat the 4s command window after a bare wake word.
+        """
+        with self._lock:
+            now = time.monotonic() - max(0.0, min(float(speech_started_ms_ago), 30000.0)) / 1000.0
+            result = self._machine.on_transcript(transcript, now=now)
+            if result.get("action") == "execute_command":
+                # The client runs /api/judge itself, so the server-side machine goes
+                # straight back to IDLE; TTS echo is guarded via /api/wake-word/tts.
+                self._machine.finish_processing(has_tts=False)
+                result["state"] = self._machine.state.value
+            return result
+
+    def tts_event(self, event: str) -> dict[str, Any] | None:
+        with self._lock:
+            if event == "start":
+                self._machine.on_tts_start()
+            elif event == "end":
+                if self._machine.state == AssistantState.SPEAKING:
+                    self._machine.on_tts_end()
+            else:
+                return None
+            return {"ok": True, "state": self._machine.state.value}
 
 
 def get_runtime_paths() -> tuple[Path, Path]:
@@ -49,6 +112,8 @@ def find_available_port(host: str, preferred_port: int) -> int:
 
 
 def make_handler(storage: LocalStorage, asset_dir: Path = ASSET_DIR):
+    wake_service = WakeWordService(storage)
+
     class AssistantRequestHandler(SimpleHTTPRequestHandler):
         def __init__(self, *args: Any, **kwargs: Any):
             super().__init__(*args, directory=str(asset_dir), **kwargs)
@@ -89,10 +154,18 @@ def make_handler(storage: LocalStorage, asset_dir: Path = ASSET_DIR):
                 self._send_json(HTTPStatus.OK, {"items": storage.list_history(limit=30)})
                 return
 
+            if parsed.path == "/api/wake-word/config":
+                self._send_json(HTTPStatus.OK, wake_service.snapshot())
+                return
+
             super().do_GET()
 
         def do_POST(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
+
+            if parsed.path.startswith("/api/wake-word/"):
+                self._handle_wake_word_post(parsed.path)
+                return
 
             if parsed.path == "/api/judge":
                 try:
@@ -173,6 +246,45 @@ def make_handler(storage: LocalStorage, asset_dir: Path = ASSET_DIR):
                     )
                 except Exception as exc:
                     self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown endpoint"})
+
+        def _handle_wake_word_post(self, path: str) -> None:
+            try:
+                body = self._read_json_body()
+            except (ValueError, UnicodeDecodeError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "JSON 본문을 읽을 수 없습니다."})
+                return
+            if not isinstance(body, dict):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "JSON 객체가 필요합니다."})
+                return
+
+            if path == "/api/wake-word/config":
+                saved, error = wake_service.update(body)
+                if saved is None:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": error})
+                    return
+                self._send_json(HTTPStatus.OK, saved)
+                return
+
+            if path == "/api/wake-word/process":
+                transcript = body.get("transcript", "")
+                if not isinstance(transcript, str):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "transcript는 문자열이어야 합니다."})
+                    return
+                ago = body.get("speechStartedMsAgo", 0)
+                if isinstance(ago, bool) or not isinstance(ago, (int, float)) or ago < 0:
+                    ago = 0
+                self._send_json(HTTPStatus.OK, wake_service.process(transcript, ago))
+                return
+
+            if path == "/api/wake-word/tts":
+                result = wake_service.tts_event(body.get("event", ""))
+                if result is None:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "event는 'start' 또는 'end'여야 합니다."})
+                    return
+                self._send_json(HTTPStatus.OK, result)
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown endpoint"})

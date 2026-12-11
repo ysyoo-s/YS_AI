@@ -42,14 +42,27 @@ def list_input_devices() -> list[dict[str, Any]]:
         return []
 
 
-def speak_text_async(text: str) -> None:
-    """Speak Korean response asynchronously using native OS speech synthesis."""
+def speak_text_async(
+    text: str,
+    on_start: Callable[[], None] | None = None,
+    on_end: Callable[[], None] | None = None,
+) -> None:
+    """Speak Korean response asynchronously using native OS speech synthesis.
+
+    ``on_start`` / ``on_end`` run on the worker thread right before and after playback
+    (used by the wake word echo guard). ``on_end`` always runs, even on failure.
+    """
     cleaned = (text or "").strip()
     if not cleaned:
         return
 
     def _run() -> None:
         system = platform.system()
+        if on_start is not None:
+            try:
+                on_start()
+            except Exception:
+                pass
         try:
             if system == "Windows":
                 escaped = cleaned.replace("'", "''")
@@ -71,6 +84,12 @@ def speak_text_async(text: str) -> None:
                 subprocess.run(["say", cleaned], check=False)
         except Exception:
             pass
+        finally:
+            if on_end is not None:
+                try:
+                    on_end()
+                except Exception:
+                    pass
 
     threading.Thread(target=_run, daemon=True).start()
 

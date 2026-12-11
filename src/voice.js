@@ -8,13 +8,18 @@ export function isSpeechRecognitionSupported() {
 }
 
 export class VoiceController {
-  constructor({ canvas, onInterim, onFinal, onStateChange, onError }) {
+  constructor({ canvas, onInterim, onFinal, onStateChange, onError, onSessionEnd }) {
     this.canvas = canvas;
     this.ctx = canvas ? canvas.getContext('2d') : null;
     this.onInterim = onInterim || (() => {});
     this.onFinal = onFinal || (() => {});
     this.onStateChange = onStateChange || (() => {});
     this.onError = onError || (() => {});
+    // Called once per recognition session after it fully ends (used by the wake word
+    // standby loop to re-arm listening). Receives { hadFinal, error }.
+    this.onSessionEnd = onSessionEnd || (() => {});
+    this.lastError = '';
+    this.speechStartedAt = 0;
 
     this.isListening = false;
     this.recognition = null;
@@ -47,6 +52,13 @@ export class VoiceController {
     this.recognition.maxAlternatives = 1;
 
     let finalTranscript = '';
+    this.lastError = '';
+    this.speechStartedAt = 0;
+
+    // Remember when the user actually started talking (wake word command window).
+    this.recognition.onspeechstart = () => {
+      if (!this.speechStartedAt) this.speechStartedAt = Date.now();
+    };
 
     this.recognition.onstart = () => {
       this.isListening = true;
@@ -55,6 +67,7 @@ export class VoiceController {
     };
 
     this.recognition.onresult = (event) => {
+      if (!this.speechStartedAt) this.speechStartedAt = Date.now();
       let interim = '';
       for (let i = event.resultIndex; i < event.results.length; i++) {
         const chunk = event.results[i][0].transcript;
@@ -68,6 +81,7 @@ export class VoiceController {
     };
 
     this.recognition.onerror = (event) => {
+      this.lastError = event.error || '';
       if (event.error === 'not-allowed') {
         this.onError('마이크 권한이 거부되었습니다. 브라우저 설정에서 마이크를 허용해 주세요.');
       } else if (event.error !== 'no-speech' && event.error !== 'aborted') {
@@ -83,12 +97,14 @@ export class VoiceController {
       if (cleaned) {
         this.onFinal(cleaned);
       }
+      this.onSessionEnd({ hadFinal: Boolean(cleaned), error: this.lastError });
     };
 
     try {
       this.recognition.start();
     } catch (err) {
       this.onError(`음성 인식을 시작할 수 없습니다: ${err.message}`);
+      this.onSessionEnd({ hadFinal: false, error: 'start-failed' });
     }
   }
 
@@ -219,13 +235,22 @@ export class VoiceController {
   }
 }
 
-export function speakKorean(text) {
+/**
+ * Speak Korean text. Optional `onStart` / `onEnd` hooks let the wake word echo
+ * guard know when the assistant's own voice is playing (`onEnd` also fires on error).
+ */
+export function speakKorean(text, { onStart, onEnd } = {}) {
   if (!('speechSynthesis' in window) || !text) return false;
   window.speechSynthesis.cancel();
   const utterance = new SpeechSynthesisUtterance(text);
   utterance.lang = 'ko-KR';
   utterance.rate = 1.03;
   utterance.pitch = 1.0;
+  if (onStart) utterance.onstart = () => onStart();
+  if (onEnd) {
+    utterance.onend = () => onEnd();
+    utterance.onerror = () => onEnd();
+  }
 
   const voices = window.speechSynthesis.getVoices();
   const koVoice = voices.find((v) => v.lang.toLowerCase().startsWith('ko'));
