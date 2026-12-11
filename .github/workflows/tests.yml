@@ -1,0 +1,47 @@
+name: Tests
+
+# PR마다(그리고 main 푸시마다) Node·Python 테스트를 자동 실행한다.
+# 로컬에 Python이 없어도 모든 PR이 같은 기준으로 검증되도록 하기 위한 워크플로우.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  # main 푸시는 검증이 누락되지 않도록 취소하지 않는다.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  test:
+    name: Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Node tests
+        run: node --test "tests/*.test.mjs"
+
+      - name: Run Python tests
+        run: python -m unittest discover -s tests -v
