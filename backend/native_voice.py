@@ -1,16 +1,45 @@
-"""Native microphone capture (sounddevice), free Korean STT (SpeechRecognition),
-and non-blocking Windows SAPI5 Korean TTS for the floating desktop overlay app.
+"""Upgraded native microphone capture with adaptive noise-floor VAD,
+auto-gain normalization, silence trimming, device selection,
+free Korean STT (Google + optional Groq Whisper), and Windows SAPI5 TTS.
 """
 
 from __future__ import annotations
 
+import io
+import json
 import math
 import platform
 import struct
 import subprocess
 import threading
 import time
-from typing import Callable
+import urllib.request
+import wave
+from typing import Any, Callable
+
+
+def list_input_devices() -> list[dict[str, Any]]:
+    """Return available audio input devices as [{index, name, samplerate}]."""
+    try:
+        import sounddevice as sd  # type: ignore
+
+        devices = sd.query_devices()
+        default_in = sd.default.device[0] if isinstance(sd.default.device, (list, tuple)) else sd.default.device
+        result: list[dict[str, Any]] = []
+        for idx, dev in enumerate(devices):
+            if dev.get("max_input_channels", 0) > 0:
+                name = str(dev.get("name", f"Microphone {idx}"))
+                result.append(
+                    {
+                        "index": idx,
+                        "name": name,
+                        "samplerate": int(dev.get("default_samplerate") or 16000),
+                        "isDefault": idx == default_in,
+                    }
+                )
+        return result
+    except Exception:
+        return []
 
 
 def speak_text_async(text: str) -> None:
@@ -46,10 +75,91 @@ def speak_text_async(text: str) -> None:
     threading.Thread(target=_run, daemon=True).start()
 
 
-class NativeVoiceRecorder:
-    """Records 16kHz mono audio with live RMS level callback and auto-silence stop."""
+def normalize_and_trim_pcm(
+    samples_f32: list[float],
+    sample_rate: int,
+    noise_floor: float = 0.005,
+) -> bytes:
+    """Remove DC offset, trim leading/trailing silence, apply auto-gain, and return 16-bit PCM."""
+    if not samples_f32:
+        return b""
 
-    SAMPLE_RATE = 16000
+    n = len(samples_f32)
+    mean = sum(samples_f32) / n
+    centered = [s - mean for s in samples_f32]
+
+    # Frame-based silence trim (20ms frames) with 250ms padding
+    frame_len = max(1, int(sample_rate * 0.02))
+    threshold = max(0.006, noise_floor * 1.8)
+    active_frames: list[int] = []
+    for i in range(0, n, frame_len):
+        chunk = centered[i : i + frame_len]
+        rms = math.sqrt(sum(x * x for x in chunk) / len(chunk))
+        if rms >= threshold:
+            active_frames.append(i)
+
+    if active_frames:
+        pad = int(sample_rate * 0.25)
+        start_idx = max(0, active_frames[0] - pad)
+        end_idx = min(n, active_frames[-1] + frame_len + pad)
+        trimmed = centered[start_idx:end_idx]
+    else:
+        trimmed = centered
+
+    peak = max((abs(x) for x in trimmed), default=0.0)
+    if peak > 1e-4:
+        gain = min(14.0, 0.85 / peak)
+        normalized = [max(-1.0, min(1.0, x * gain)) for x in trimmed]
+    else:
+        normalized = trimmed
+
+    pcm_ints = [int(max(-32768, min(32767, round(x * 32767.0)))) for x in normalized]
+    return struct.pack(f"<{len(pcm_ints)}h", *pcm_ints)
+
+
+def pcm_to_wav_bytes(pcm16_bytes: bytes, sample_rate: int) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm16_bytes)
+    return buf.getvalue()
+
+
+def transcribe_with_groq_whisper(wav_bytes: bytes, api_key: str) -> str:
+    """High-accuracy Korean STT via Groq's free-tier Whisper Large v3 Turbo API."""
+    boundary = "----VoiceAssistantBoundary7MA4YWxkTrZu0gW"
+    parts = [
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="file"; filename="speech.wav"\r\n'
+        "Content-Type: audio/wav\r\n\r\n".encode("utf-8"),
+        wav_bytes,
+        f"\r\n--{boundary}\r\n"
+        'Content-Disposition: form-data; name="model"\r\n\r\n'
+        "whisper-large-v3-turbo\r\n"
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="language"\r\n\r\n'
+        "ko\r\n"
+        f"--{boundary}--\r\n".encode("utf-8"),
+    ]
+    body = b"".join(parts)
+    req = urllib.request.Request(
+        "https://api.groq.com/openai/v1/audio/transcriptions",
+        data=body,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    return (data.get("text") or "").strip()
+
+
+class NativeVoiceRecorder:
+    """Records microphone audio with adaptive noise calibration, auto-gain, and Korean STT."""
 
     def __init__(
         self,
@@ -58,12 +168,16 @@ class NativeVoiceRecorder:
         on_status: Callable[[str], None] | None = None,
         on_error: Callable[[str], None] | None = None,
         on_done: Callable[[], None] | None = None,
+        device_index: int | None = None,
+        groq_api_key: str = "",
     ):
         self.on_level = on_level or (lambda _: None)
         self.on_transcript = on_transcript or (lambda _: None)
         self.on_status = on_status or (lambda _: None)
         self.on_error = on_error or (lambda _: None)
         self.on_done = on_done or (lambda: None)
+        self.device_index = device_index
+        self.groq_api_key = groq_api_key
 
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -80,6 +194,32 @@ class NativeVoiceRecorder:
     def stop(self) -> None:
         self._stop_event.set()
 
+    def _open_stream(self, sd, callback):
+        candidate_rates = [16000]
+        try:
+            dev_info = sd.query_devices(self.device_index, "input")
+            native_rate = int(dev_info.get("default_samplerate") or 44100)
+            if native_rate not in candidate_rates:
+                candidate_rates.append(native_rate)
+        except Exception:
+            candidate_rates.extend([44100, 48000])
+
+        last_err = None
+        for rate in candidate_rates:
+            try:
+                stream = sd.InputStream(
+                    device=self.device_index,
+                    samplerate=rate,
+                    channels=1,
+                    dtype="float32",
+                    blocksize=int(rate * 0.04),
+                    callback=callback,
+                )
+                return stream, rate
+            except Exception as exc:
+                last_err = exc
+        raise RuntimeError(f"마이크 스트림을 열 수 없습니다: {last_err}")
+
     def _record_and_transcribe(self) -> None:
         try:
             import numpy as np  # type: ignore
@@ -90,47 +230,71 @@ class NativeVoiceRecorder:
             self.on_done()
             return
 
-        chunks: list[bytes] = []
+        captured_blocks: list[Any] = []
+        calibration_rms: list[float] = []
+        noise_floor = 0.008
+        calibrated = False
         heard_speech = False
-        last_speech_time = time.monotonic()
-        start_time = last_speech_time
-        speech_threshold = 0.018
-        silence_timeout = 1.5
-        max_duration = 14.0
+        start_time = time.monotonic()
+        last_speech_time = start_time
+        speech_start_time = 0.0
+
+        calibration_secs = 0.32
+        silence_timeout = 1.65
+        min_speech_secs = 0.35
+        max_duration = 16.0
 
         def callback(indata, frames, time_info, status):
-            nonlocal heard_speech, last_speech_time
+            nonlocal noise_floor, calibrated, heard_speech, last_speech_time, speech_start_time
             if self._stop_event.is_set():
                 return
-            mono = indata[:, 0]
-            rms = float(np.sqrt(np.mean(mono * mono)))
-            level = min(1.0, rms * 14.0)
-            self.on_level(level)
 
+            mono = indata[:, 0].copy()
+            rms = float(np.sqrt(np.mean(mono * mono)))
             now = time.monotonic()
+            elapsed = now - start_time
+
+            if elapsed < calibration_secs:
+                calibration_rms.append(rms)
+                self.on_level(min(1.0, rms * 18.0))
+                captured_blocks.append(mono)
+                return
+
+            if not calibrated:
+                calibrated = True
+                if calibration_rms:
+                    sorted_c = sorted(calibration_rms)
+                    noise_floor = sorted_c[len(sorted_c) // 2]
+                noise_floor = max(0.002, min(0.06, noise_floor))
+
+            # Visual meter normalized against noise floor
+            level = min(1.0, max(0.0, (rms - noise_floor * 0.8) * 20.0))
+            self.on_level(level)
+            captured_blocks.append(mono)
+
+            speech_threshold = max(0.008, noise_floor * 2.35)
             if rms >= speech_threshold:
-                heard_speech = True
+                if not heard_speech:
+                    heard_speech = True
+                    speech_start_time = now
                 last_speech_time = now
 
-            pcm16 = np.clip(mono * 32767.0, -32768, 32767).astype(np.int16)
-            chunks.append(pcm16.tobytes())
-
-            if heard_speech and (now - last_speech_time) >= silence_timeout:
-                self._stop_event.set()
-            elif (now - start_time) >= max_duration:
-                self._stop_event.set()
-
-        try:
-            self.on_status("LISTENING // 말씀해 주세요…")
-            with sd.InputStream(
-                samplerate=self.SAMPLE_RATE,
-                channels=1,
-                dtype="float32",
-                blocksize=1024,
-                callback=callback,
+            if (
+                heard_speech
+                and (now - speech_start_time) >= min_speech_secs
+                and (now - last_speech_time) >= silence_timeout
             ):
+                self._stop_event.set()
+            elif elapsed >= max_duration:
+                self._stop_event.set()
+
+        sample_rate = 16000
+        try:
+            self.on_status("듣고 있습니다… 말씀이 끝나면 자동으로 인식합니다")
+            stream, sample_rate = self._open_stream(sd, callback)
+            with stream:
                 while not self._stop_event.is_set():
-                    time.sleep(0.05)
+                    time.sleep(0.04)
         except Exception as exc:
             self.is_recording = False
             self.on_level(0.0)
@@ -141,23 +305,36 @@ class NativeVoiceRecorder:
         self.is_recording = False
         self.on_level(0.0)
 
-        pcm_bytes = b"".join(chunks)
-        if not pcm_bytes:
-            self.on_error("녹음된 음성이 없습니다.")
+        if not captured_blocks:
+            self.on_error("녹음된 음성이 없습니다. 설정에서 마이크 장치를 확인해 주세요.")
             self.on_done()
             return
 
-        self.on_status("TRANSCRIBING // 음성을 텍스트로 변환 중…")
-        try:
-            import speech_recognition as sr  # type: ignore
+        all_samples = np.concatenate(captured_blocks).tolist()
+        pcm_bytes = normalize_and_trim_pcm(all_samples, sample_rate, noise_floor=noise_floor)
+        if len(pcm_bytes) < int(sample_rate * 0.2) * 2:
+            self.on_error("목소리가 너무 짧거나 작습니다. 마이크 가까이에서 다시 말씀해 주세요.")
+            self.on_done()
+            return
 
-            recognizer = sr.Recognizer()
-            audio = sr.AudioData(pcm_bytes, self.SAMPLE_RATE, 2)
-            text = recognizer.recognize_google(audio, language="ko-KR")
-            if text.strip():
-                self.on_transcript(text.strip())
+        self.on_status("음성을 텍스트로 변환하는 중…")
+        try:
+            text = ""
+            if self.groq_api_key:
+                wav_bytes = pcm_to_wav_bytes(pcm_bytes, sample_rate)
+                text = transcribe_with_groq_whisper(wav_bytes, self.groq_api_key)
             else:
-                self.on_error("음성을 인식하지 못했습니다. 다시 말씀해 주세요.")
+                import speech_recognition as sr  # type: ignore
+
+                recognizer = sr.Recognizer()
+                audio = sr.AudioData(pcm_bytes, sample_rate, 2)
+                text = recognizer.recognize_google(audio, language="ko-KR")
+
+            cleaned = (text or "").strip()
+            if cleaned:
+                self.on_transcript(cleaned)
+            else:
+                self.on_error("음성을 인식하지 못했습니다. 설정에서 마이크를 확인하거나 다시 말씀해 주세요.")
         except Exception as exc:
             self.on_error(f"음성 인식 실패: {exc}")
         finally:

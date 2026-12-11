@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 
 from backend.judgment_engine import judge_locally, parse_korean_amount, parse_korean_datetime
-from backend.native_voice import compute_pcm_rms
+from backend.native_voice import compute_pcm_rms, normalize_and_trim_pcm, pcm_to_wav_bytes
 from local_app import create_server
 
 
@@ -15,6 +15,13 @@ class TestPythonJudgmentEngine(unittest.TestCase):
     def test_compute_pcm_rms(self):
         self.assertEqual(compute_pcm_rms(b""), 0.0)
         self.assertGreater(compute_pcm_rms(b"\x00\x40" * 16), 0.4)
+
+    def test_audio_normalization_and_wav(self):
+        quiet = [0.0] * 800 + [0.02, -0.02] * 400 + [0.0] * 800
+        pcm = normalize_and_trim_pcm(quiet, 16000, noise_floor=0.003)
+        self.assertGreater(compute_pcm_rms(pcm), 0.15)
+        wav = pcm_to_wav_bytes(pcm, 16000)
+        self.assertTrue(wav.startswith(b"RIFF"))
 
     def test_parse_korean_datetime(self):
         base = datetime(2026, 12, 10, 9, 0, 0)
