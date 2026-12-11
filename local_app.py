@@ -25,7 +25,9 @@ from backend.wake_word import (
     AssistantState,
     build_wake_machine,
     default_wake_settings,
+    is_openwakeword_available,
     normalize_wake_settings,
+    resolve_wake_engine,
 )
 
 WAKE_WORD_SETTING_KEY = "wake_word"
@@ -40,12 +42,22 @@ class WakeWordService:
         saved = storage.get_setting(WAKE_WORD_SETTING_KEY)
         settings, _ = normalize_wake_settings(saved if isinstance(saved, dict) else {})
         self._settings = settings or default_wake_settings()
-        self._machine = build_wake_machine(self._settings)
+        self._machine = self._build_machine(self._settings)
+
+    def _public(self) -> dict[str, Any]:
+        # The web page itself always detects via browser STT transcripts; "activeEngine"
+        # reports what the requested engine resolves to on this machine (desktop overlay).
+        return {
+            **self._settings,
+            "state": self._machine.state.value,
+            "openWakeWordAvailable": is_openwakeword_available(),
+            "activeEngine": resolve_wake_engine(self._settings),
+        }
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             self._machine.check_timeout()
-            return {**self._settings, "state": self._machine.state.value}
+            return self._public()
 
     def update(self, payload: Any) -> tuple[dict[str, Any] | None, str]:
         with self._lock:
@@ -54,8 +66,13 @@ class WakeWordService:
                 return None, error
             self._storage.set_setting(WAKE_WORD_SETTING_KEY, settings)
             self._settings = settings
-            self._machine = build_wake_machine(settings)
-            return {**settings, "state": self._machine.state.value}, ""
+            self._machine = self._build_machine(settings)
+            return self._public(), ""
+
+    @staticmethod
+    def _build_machine(settings: dict[str, Any]):
+        # The HTTP API only ever receives transcripts, so it always matches text.
+        return build_wake_machine({**settings, "engine": "transcript"})
 
     def process(self, transcript: str, speech_started_ms_ago: float = 0.0) -> dict[str, Any]:
         """Run one STT result through the state machine.

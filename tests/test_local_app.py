@@ -205,6 +205,39 @@ class TestLocalAppServer(unittest.TestCase):
         status, body = self._request_error("POST", "/api/wake-word/tts", {"event": "pause"})
         self.assertEqual(status, 400)
 
+    # --- Phase 3: engine selection ----------------------------------------------
+
+    def test_wake_word_config_reports_engine_and_availability(self):
+        status, cfg = self._request("GET", "/api/wake-word/config")
+        self.assertEqual(status, 200)
+        self.assertEqual(cfg["engine"], "transcript")
+        self.assertIn("openWakeWordAvailable", cfg)
+        self.assertIsInstance(cfg["openWakeWordAvailable"], bool)
+        self.assertEqual(cfg["activeEngine"], "transcript")
+
+    def test_wake_word_engine_saved_with_safe_fallback(self):
+        status, saved = self._request("POST", "/api/wake-word/config", {"engine": "auto"})
+        self.assertEqual(status, 200)
+        self.assertEqual(saved["engine"], "auto")
+        expected = "openwakeword" if saved["openWakeWordAvailable"] else "transcript"
+        self.assertEqual(saved["activeEngine"], expected)
+
+        # Transcript processing keeps working whatever engine was requested.
+        self._enable_wake_word()
+        status, res = self._request("POST", "/api/wake-word/process", {"transcript": "자비스 오늘 일정 알려줘"})
+        self.assertEqual(status, 200)
+        self.assertEqual(res["action"], "execute_command")
+
+        status, cfg = self._request("GET", "/api/wake-word/config")
+        self.assertEqual(cfg["engine"], "auto")
+
+    def test_wake_word_rejects_unknown_engine(self):
+        status, body = self._request_error("POST", "/api/wake-word/config", {"engine": "invalid"})
+        self.assertEqual(status, 400)
+        self.assertIn("error", body)
+        status, cfg = self._request("GET", "/api/wake-word/config")
+        self.assertEqual(cfg["engine"], "transcript")
+
 
 if __name__ == "__main__":
     unittest.main()

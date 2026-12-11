@@ -9,6 +9,7 @@ import io
 import json
 import math
 import platform
+import queue
 import struct
 import subprocess
 import threading
@@ -358,6 +359,122 @@ class NativeVoiceRecorder:
             self.on_error(f"음성 인식 실패: {exc}")
         finally:
             self.on_done()
+
+
+class OfflineWakeListener:
+    """Low-load, fully-offline wake word listener (Phase 3).
+
+    Streams 16 kHz mono int16 audio in 80 ms frames (1280 samples), keeps a rolling
+    pre-roll in an AudioRingBuffer and feeds every frame to ``engine.detect_from_pcm``
+    (e.g. OpenWakeWordEngine). No network requests are made. On detection it calls
+    ``on_detected(match, preroll_pcm)``. ``pause()`` / ``resume()`` drop audio while the
+    assistant itself is speaking or another recorder owns the microphone.
+    """
+
+    SAMPLE_RATE = 16000
+    FRAME_SAMPLES = 1280  # 80 ms at 16 kHz (openWakeWord's native frame size)
+
+    def __init__(
+        self,
+        engine: Any,
+        on_detected: Callable[[Any, bytes], None],
+        on_error: Callable[[str], None] | None = None,
+        device_index: int | None = None,
+        preroll_seconds: float = 2.0,
+        detect_cooldown_seconds: float = 1.5,
+        clock: Callable[[], float] = time.monotonic,
+    ):
+        from backend.wake_word import AudioRingBuffer
+
+        self.engine = engine
+        self.on_detected = on_detected
+        self.on_error = on_error or (lambda _: None)
+        self.device_index = device_index
+        self.detect_cooldown_seconds = detect_cooldown_seconds
+        self.ring = AudioRingBuffer(preroll_seconds, self.SAMPLE_RATE)
+        self._clock = clock
+        self._last_detect_ts = -1e9
+        self._frames: "queue.Queue[bytes]" = queue.Queue(maxsize=64)
+        self._stop_event = threading.Event()
+        self._paused = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    @property
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive() and not self._stop_event.is_set()
+
+    @property
+    def is_paused(self) -> bool:
+        return self._paused.is_set()
+
+    def start(self) -> None:
+        if self.is_running:
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    def pause(self) -> None:
+        self._paused.set()
+        self.ring.clear()
+
+    def resume(self) -> None:
+        self.ring.clear()
+        self._paused.clear()
+
+    def process_frame(self, frame: bytes) -> Any:
+        """Run one PCM frame through the detector. Returns the match when it fired."""
+        if self._paused.is_set() or not frame:
+            return None
+        self.ring.append(frame)
+        match = self.engine.detect_from_pcm(frame, self.SAMPLE_RATE)
+        if not getattr(match, "matched", False):
+            return None
+        now = self._clock()
+        if (now - self._last_detect_ts) < self.detect_cooldown_seconds:
+            return None
+        self._last_detect_ts = now
+        preroll = self.ring.snapshot()
+        self.ring.clear()
+        self.on_detected(match, preroll)
+        return match
+
+    def _run(self) -> None:
+        try:
+            import sounddevice as sd  # type: ignore
+        except Exception as exc:
+            self.on_error(f"오프라인 호출어용 마이크 모듈을 불러올 수 없습니다: {exc}")
+            return
+
+        def callback(indata, frames, time_info, status):  # audio thread: copy only
+            if self._paused.is_set():
+                return
+            try:
+                self._frames.put_nowait(indata.tobytes())
+            except queue.Full:
+                pass  # drop frames rather than block the audio driver
+
+        try:
+            stream = sd.InputStream(
+                device=self.device_index,
+                samplerate=self.SAMPLE_RATE,
+                channels=1,
+                dtype="int16",
+                blocksize=self.FRAME_SAMPLES,
+                callback=callback,
+            )
+            with stream:
+                while not self._stop_event.is_set():
+                    try:
+                        frame = self._frames.get(timeout=0.2)
+                    except queue.Empty:
+                        continue
+                    self.process_frame(frame)
+        except Exception as exc:
+            self.on_error(f"오프라인 호출어 엔진 오류: {exc}")
 
 
 def compute_pcm_rms(pcm16_bytes: bytes) -> float:

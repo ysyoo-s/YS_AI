@@ -38,7 +38,16 @@ const state = {
     wakeWords: ['자비스', '헤이 자비스'],
     sensitivity: 0.75,
     prefixOnly: true,
+    // Phase 3: requested engine + whether the optional openWakeWord package is installed.
+    engine: 'transcript',
+    activeEngine: 'transcript',
+    openWakeWordAvailable: false,
   },
+};
+
+const WAKE_ENGINE_LABELS = {
+  transcript: '음성 인식(STT) 전사 방식',
+  openwakeword: 'openWakeWord 오프라인',
 };
 
 const wakeIdleBadge = () => `호출어 대기 중 — "${state.wake.wakeWords[0] || '자비스'}"라고 불러 주세요`;
@@ -100,6 +109,8 @@ const el = {
   wakeSensitivityInput: document.getElementById('wake-sensitivity-input'),
   wakeSensitivityValue: document.getElementById('wake-sensitivity-value'),
   wakeSettingsHelp: document.getElementById('wake-settings-help'),
+  wakeEngineSelect: document.getElementById('wake-engine-select'),
+  wakeEngineStatus: document.getElementById('wake-engine-status'),
 };
 
 let toastTimer = null;
@@ -315,6 +326,24 @@ function applyWakeConfig(data) {
   if (Array.isArray(data.wakeWords)) state.wake.wakeWords = data.wakeWords;
   if (typeof data.sensitivity === 'number') state.wake.sensitivity = data.sensitivity;
   if (typeof data.prefixOnly === 'boolean') state.wake.prefixOnly = data.prefixOnly;
+  if (typeof data.engine === 'string') state.wake.engine = data.engine;
+  if (typeof data.activeEngine === 'string') state.wake.activeEngine = data.activeEngine;
+  if (typeof data.openWakeWordAvailable === 'boolean') {
+    state.wake.openWakeWordAvailable = data.openWakeWordAvailable;
+  }
+}
+
+function wakeEngineStatusText() {
+  const { engine, activeEngine, openWakeWordAvailable } = state.wake;
+  const installed = openWakeWordAvailable
+    ? 'openWakeWord 설치됨.'
+    : 'openWakeWord 미설치 (pip install openwakeword onnxruntime).';
+  const active = `이 PC에서 이 설정이 실제로 쓰는 엔진: ${WAKE_ENGINE_LABELS[activeEngine] || activeEngine}.`;
+  const fallback =
+    engine !== 'transcript' && activeEngine === 'transcript'
+      ? ' 미설치라서 전사 방식으로 자동 전환됩니다.'
+      : '';
+  return `${installed} ${active}${fallback} 브라우저 화면은 항상 전사 방식으로 호출어를 듣습니다.`;
 }
 
 async function loadWakeConfig() {
@@ -365,6 +394,9 @@ function updateWakeUi() {
   if (el.wakeSettingsHelp && !state.wake.available) {
     el.wakeSettingsHelp.textContent = '호출어 대기는 로컬 앱(local_app.py / .exe)으로 실행했을 때만 사용할 수 있습니다.';
   }
+  if (el.wakeEngineStatus) {
+    el.wakeEngineStatus.textContent = state.wake.available ? wakeEngineStatusText() : '';
+  }
   setWakeBadge(state.wake.available && state.wake.enabled ? wakeIdleBadge() : '');
 }
 
@@ -374,6 +406,7 @@ function fillWakeSettingsForm() {
   el.wakeWordsInput.value = state.wake.wakeWords.join(', ');
   el.wakeSensitivityInput.value = String(state.wake.sensitivity);
   el.wakeSensitivityValue.textContent = Number(state.wake.sensitivity).toFixed(2);
+  if (el.wakeEngineSelect) el.wakeEngineSelect.value = state.wake.engine;
 }
 
 function readWakeSettingsForm() {
@@ -384,6 +417,7 @@ function readWakeSettingsForm() {
       .map((w) => w.trim())
       .filter(Boolean),
     sensitivity: Number(el.wakeSensitivityInput.value),
+    ...(el.wakeEngineSelect ? { engine: el.wakeEngineSelect.value } : {}),
   };
 }
 
