@@ -44,7 +44,9 @@ from PySide6.QtGui import (
     QPainterPath,
     QPen,
     QPixmap,
+    QKeySequence,
     QRadialGradient,
+    QShortcut,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -103,8 +105,15 @@ from backend.native_voice import (
     list_input_devices,
     resolve_tts_voice,
     speak_text_async,
+    stop_speaking,
 )
-from backend.startup import is_startup_enabled, set_startup_enabled
+from backend.pc_control import is_safe as is_safe_pc_command, run_pc_command
+from backend.startup import (
+    is_elevated_startup_enabled,
+    is_startup_enabled,
+    set_elevated_startup_enabled,
+    set_startup_enabled,
+)
 from backend.storage import LocalStorage
 from backend.wake_word import (
     AssistantState,
@@ -198,8 +207,21 @@ def auto_executable_actions(result: dict[str, Any], enabled: bool) -> list[dict[
         return []
     return [
         a for a in (result.get("actions") or [])
-        if isinstance(a, dict) and a.get("type") in SAFE_AUTO_ACTION_TYPES
+        if isinstance(a, dict)
+        and (
+            a.get("type") in SAFE_AUTO_ACTION_TYPES
+            or (a.get("type") == "pc_control" and is_safe_pc_command((a.get("payload") or {}).get("command", "")))
+        )
     ]
+
+
+def confirm_pc_action(result: dict[str, Any]) -> dict[str, Any] | None:
+    """The PC command that needs a spoken "예" first (close window / lock / typing), if any."""
+    for a in result.get("actions") or []:
+        if isinstance(a, dict) and a.get("type") == "pc_control":
+            if not is_safe_pc_command((a.get("payload") or {}).get("command", "")):
+                return a
+    return None
 
 
 WAKE_ENGINE_LABELS = (
@@ -1414,6 +1436,8 @@ class JarvisOverlayApp(QWidget):
         self.signals.offline_wake.connect(self._on_offline_wake)
         self.signals.offline_error.connect(self._on_offline_error)
         self.signals.timer_fired.connect(self._on_timer_fired)
+        for window in (self, self.drawer):  # Esc cuts the current reply short
+            QShortcut(QKeySequence(Qt.Key_Escape), window, activated=self._interrupt_speech)
 
         # Desktop commands (app launch / search / timers / history queries)
         self.timers = TimerManager()
@@ -1424,6 +1448,7 @@ class JarvisOverlayApp(QWidget):
         #   "manual"  = orb click / menu (Phase 1 behaviour)
         #   "wake"    = transcript-engine standby loop (records + STT, re-armed continuously)
         #   "command" = one follow-up command capture after an offline (openWakeWord) detection
+        #   "confirm" = the spoken yes/no answer to a PC command that needs approval
         self._offline_disabled = False  # set when the offline engine failed at runtime
         self.wake_sm = self._build_wake_machine()
         self.drawer.set_wake_pill(self._wake_enabled())
@@ -1600,7 +1625,10 @@ class JarvisOverlayApp(QWidget):
         """(Re)arm wake word listening while idle (offline listener or STT standby loop)."""
         if not self._wake_enabled() or self.recorder.is_recording:
             return
-        if self.mode != "standby" or self.wake_sm.state == AssistantState.SPEAKING:
+        if self.mode != "standby" or self.wake_sm.state in (
+            AssistantState.SPEAKING,
+            AssistantState.AWAITING_CONFIRMATION,
+        ):
             return
         remaining = self._wake_resume_at - time.monotonic()
         if remaining > 0:  # error backoff in effect
@@ -1633,7 +1661,7 @@ class JarvisOverlayApp(QWidget):
     def _check_wake_timeout(self) -> None:
         if not self._wake_enabled():
             return
-        if self.recorder.is_recording and self._listen_source in ("wake", "command"):
+        if self.recorder.is_recording and self._listen_source in ("wake", "command", "confirm"):
             # A capture is in progress: STT latency must not eat the 4s command window.
             # The transcript is evaluated at the capture's start time instead.
             return
@@ -1667,7 +1695,56 @@ class JarvisOverlayApp(QWidget):
         self._speaking = False
         if self.wake_sm.state == AssistantState.SPEAKING:
             self.wake_sm.on_tts_end()
+        if self.wake_sm.state == AssistantState.AWAITING_CONFIRMATION:
+            self._listen_for_confirmation()  # the question was just asked
+            return
         self._schedule_wake_listen()
+
+    # ------------------------------------------------------------------
+    # PC control: spoken approval & barge-in
+    # ------------------------------------------------------------------
+
+    def _ask_confirmation(self, action: dict[str, Any], question: str) -> None:
+        self.wake_sm.request_confirmation(action)
+        self.drawer.set_status(question)
+        if not self._speak(question):  # TTS off: listen for the answer right away
+            self._listen_for_confirmation()
+
+    def _listen_for_confirmation(self) -> None:
+        if self.recorder.is_recording:
+            return
+        self._pause_offline_listener()
+        self._listen_source = "confirm"
+        self._wake_capture_started = time.monotonic()
+        self.recorder = self._build_recorder()
+        self.mode = "listening"
+        self.drawer.set_status("'네' 또는 '취소'라고 말씀해 주세요…", is_listening=True)
+        self.recorder.start()
+
+    def _handle_confirmation(self, text: str) -> None:
+        res = self.wake_sm.answer_confirmation(text, now=self._wake_capture_started)
+        verdict = res.get("action")
+        if verdict == "confirmed":
+            self.wake_sm.finish_processing(has_tts=False)
+            outcome = self.execute_action(res["pending"], speak=False)
+            if not outcome.get("ok"):
+                self._speak(outcome.get("message") or "실행하지 못했어요.")
+        elif verdict == "cancelled":
+            self.drawer.set_status("취소했어요.")
+            self._speak("취소했어요.")
+        elif self.wake_sm.state == AssistantState.AWAITING_CONFIRMATION:
+            self.drawer.set_status(f"'{text}' — 잘 못 알아들었어요. '네' 또는 '취소'라고 말씀해 주세요.")
+        # unclear answers re-listen from _on_recording_done until the 8s window closes
+
+    def _interrupt_speech(self) -> bool:
+        """Orb click / Esc / listen hotkey while a reply plays: stop it. True if speech was cut."""
+        if not self._speaking:
+            return False
+        if self.wake_sm.pending_action is not None:  # cutting the question off means "never mind"
+            self.wake_sm.pending_action = None
+            self.drawer.set_status("취소했어요.")
+        stop_speaking()
+        return True
 
     def _build_recorder(self) -> NativeVoiceRecorder:
         return NativeVoiceRecorder(
@@ -1719,6 +1796,9 @@ class JarvisOverlayApp(QWidget):
         self.a_startup_tray = QAction(self._startup_menu_text(), self)
         self.a_startup_tray.setEnabled(startup_supported())
         self.a_startup_tray.triggered.connect(self._toggle_startup)
+        self.a_admin_tray = QAction(self._admin_startup_menu_text(), self)
+        self.a_admin_tray.setEnabled(startup_supported())
+        self.a_admin_tray.triggered.connect(self._toggle_admin_startup)
         a_logs = QAction("로그 폴더 열기", self)
         a_logs.triggered.connect(self._open_log_folder)
         a_quit = QAction("종료", self)
@@ -1727,6 +1807,7 @@ class JarvisOverlayApp(QWidget):
         menu.addAction(a_mic)
         menu.addAction(self.a_wake_tray)
         menu.addAction(self.a_startup_tray)
+        menu.addAction(self.a_admin_tray)
         menu.addAction(a_cfg)
         menu.addAction(a_logs)
         menu.addSeparator()
@@ -1807,6 +1888,8 @@ class JarvisOverlayApp(QWidget):
 
     def _on_global_hotkey(self, hotkey_id: int) -> None:
         if hotkey_id == HOTKEY_LISTEN:
+            if self._interrupt_speech():
+                return
             if not self.drawer.isVisible():
                 self.drawer.show()
                 self._dock_drawer()
@@ -1843,6 +1926,12 @@ class JarvisOverlayApp(QWidget):
         """Run one action. ``speak=False`` lets the caller decide what to read out."""
         action_type = action.get("type")
         payload = action.get("payload") or {}
+        if action_type == "pc_control":
+            # Confirm-tier commands reach here only after a spoken "예" or a click on the card.
+            result = run_pc_command(payload.get("command", ""), payload)
+            message = result.get("message", "")
+            self.drawer.set_status(message if result.get("ok") else f"실행 실패: {message}")
+            return result
         if action_type in DESKTOP_ACTION_TYPES:
             try:
                 result = execute_desktop_action(
@@ -1929,6 +2018,9 @@ class JarvisOverlayApp(QWidget):
 
     def _on_transcript_ready(self, text: str) -> None:
         self._note_wake_success()
+        if self._listen_source == "confirm":
+            self._handle_confirmation(text)
+            return
         # Wake word OFF, or an explicit orb click: behave exactly like Phase 1.
         if not self._wake_enabled() or self._listen_source == "manual":
             self.drawer.input_box.setText(text)
@@ -1956,6 +2048,10 @@ class JarvisOverlayApp(QWidget):
                 spoken = outcome.get("message") or spoken
             elif action.get("type") == "query_history" and outcome.get("message"):
                 spoken = outcome["message"]  # read the answer instead of "찾아볼게요"
+        pending = confirm_pc_action(result)
+        if pending is not None:  # close window / lock / typing: ask first, run on a spoken "예"
+            self._ask_confirmation(pending, spoken)
+            return
         if not self._speak(spoken):
             self._schedule_wake_listen()
 
@@ -2000,6 +2096,12 @@ class JarvisOverlayApp(QWidget):
             self._pending_manual_listen = False
             self.toggle_listening()
             return
+        if self._listen_source == "confirm" and self.wake_sm.state == AssistantState.AWAITING_CONFIRMATION:
+            if self.wake_sm.check_timeout():
+                self.drawer.set_status("대답이 없어서 취소했어요.")
+            else:
+                self._listen_for_confirmation()  # silence or an unclear answer: ask again
+                return
         self._schedule_wake_listen()
 
     def _tick_animation(self) -> None:
@@ -2200,7 +2302,7 @@ class JarvisOverlayApp(QWidget):
         if event.button() == Qt.LeftButton:
             self._dragging = False
             self.setCursor(QCursor(Qt.OpenHandCursor))
-            if not self._drag_moved:
+            if not self._drag_moved and not self._interrupt_speech():
                 self.toggle_listening()
 
     def mouseDoubleClickEvent(self, event) -> None:
@@ -2239,6 +2341,10 @@ class JarvisOverlayApp(QWidget):
         a_startup.setEnabled(startup_supported())
         a_startup.triggered.connect(self._toggle_startup)
 
+        a_admin = menu.addAction(self._admin_startup_menu_text())
+        a_admin.setEnabled(startup_supported())
+        a_admin.triggered.connect(self._toggle_admin_startup)
+
         a_cfg = menu.addAction("설정 (마이크 / STT / 엔진)")
         a_cfg.triggered.connect(self.open_settings)
 
@@ -2273,6 +2379,30 @@ class JarvisOverlayApp(QWidget):
             logger.warning("시작 프로그램 변경 실패: %s", message)
         self.drawer.set_status(message)
         self._update_startup_tray_text()
+
+    def _admin_startup_menu_text(self) -> str:
+        label = "관리자 권한 자동 실행 (부팅 시 UAC 없음)"
+        if not startup_supported():
+            return f"{label} (Windows 전용)"
+        return f"{label}: {'켜짐' if is_elevated_startup_enabled() else '꺼짐'}"
+
+    def _toggle_admin_startup(self) -> None:
+        enable = not is_elevated_startup_enabled()
+        ok, message = set_elevated_startup_enabled(enable)
+        (logger.info if ok else logger.warning)("관리자 자동 실행 %s: %s", "등록" if enable else "해제", message)
+        self.drawer.set_status(message)
+        # Not elevated: the change lands after the UAC prompt, so look again a little later.
+        QTimer.singleShot(0, self._refresh_admin_startup)
+        QTimer.singleShot(5000, self._refresh_admin_startup)
+
+    def _refresh_admin_startup(self) -> None:
+        # The elevated task replaces the plain Run entry: two entries would start YS AI twice.
+        if is_elevated_startup_enabled() and is_startup_enabled():
+            set_startup_enabled(False)
+        self._update_startup_tray_text()
+        action = getattr(self, "a_admin_tray", None)
+        if action is not None:
+            action.setText(self._admin_startup_menu_text())
 
     def _open_log_folder(self) -> None:
         folder = log_file_path(self.storage.data_dir).parent

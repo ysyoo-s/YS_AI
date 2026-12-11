@@ -29,6 +29,7 @@ INTENT_LABELS = {
     "web_search": "웹 · 유튜브 검색",
     "timer": "타이머 · 알람",
     "query_history": "내 기록 조회",
+    "pc_control": "PC 제어",
 }
 
 MIN_TIMER_SECONDS = 1
@@ -204,6 +205,87 @@ def _detect_timer(text: str) -> int | None:
             return None
     seconds = parse_korean_duration(text)
     return seconds if seconds > 0 else None
+
+
+# Spoken PC commands -> backend.pc_control commands. First match wins, so specific phrases
+# ("창 닫아") come before generic ones; folder names need "폴더" so "바탕화면 보여줘" stays show_desktop.
+PC_COMMAND_PATTERNS: tuple[tuple[str, str], ...] = (
+    (r"(화면|컴퓨터|pc|피시)\s*(을|를)?\s*(잠가|잠궈|잠금|잠그)", "lock_screen"),
+    (r"(창|윈도우|프로그램)\s*(을|를)?\s*(닫아|꺼\s*줘|종료)", "close_window"),
+    (r"최소화", "minimize_window"),
+    (r"(창\s*(을|를)?\s*(전환|바꿔|넘겨)|다른\s*창|이전\s*창)", "switch_window"),
+    (r"(바탕\s*화면|데스크톱)\s*(으로|을|를)?\s*(보여|가|이동|띄워)", "show_desktop"),
+    (r"(음소거|소리\s*(꺼|끄|없애)|뮤트)", "volume_mute"),
+    (r"(볼륨|소리|음량)\s*(을|를|좀)?\s*(올려|키워|크게|높여|업)", "volume_up"),
+    (r"(볼륨|소리|음량)\s*(을|를|좀)?\s*(내려|줄여|작게|낮춰|다운)", "volume_down"),
+    (r"(다음\s*(곡|노래|트랙|영상)|넘겨\s*줘)", "media_next"),
+    (r"(이전\s*(곡|노래|트랙|영상)|앞\s*(곡|노래))", "media_prev"),
+    (r"(일시\s*정지|노래\s*(멈춰|꺼)|음악\s*(멈춰|꺼)|다시\s*재생|재생해)", "media_play_pause"),
+    (r"(위로\s*(스크롤|올려)|스크롤\s*(을)?\s*(위로|올려))", "scroll_up"),
+    (r"(아래로\s*(스크롤|내려)|스크롤\s*(을)?\s*(아래로|내려))", "scroll_down"),
+)
+PC_FOLDER_PATTERNS: tuple[tuple[str, str], ...] = (
+    (r"(다운로드|다운\s*받은)", "downloads"),
+    (r"(문서|도큐먼트)", "documents"),
+    (r"(바탕\s*화면|데스크톱)", "desktop"),
+)
+PC_TYPE_TEXT = re.compile(r"^[\"'“‘]?(.+?)[\"'”’]?\s*(이)?라고\s*(?:입력|타이핑|타자|써|쳐)")
+
+
+def _detect_pc_command(text: str) -> tuple[str, dict[str, str]] | None:
+    typed = PC_TYPE_TEXT.search(text.strip())
+    if typed and typed.group(1).strip():
+        body = typed.group(1).strip()
+        # "이라고" follows a final consonant; after a vowel the 이 belongs to the word ("아이라고").
+        if typed.group(2) and _eul_reul(body) == "를":
+            body += "이"
+        return "type_text", {"text": body}
+    lowered = text.lower()
+    if re.search(r"폴더", text) and re.search(SITE_OPEN_VERB, text):
+        for pattern, folder in PC_FOLDER_PATTERNS:
+            if re.search(pattern, text):
+                return "open_folder", {"folder": folder}
+    if re.search(r"(타이머|알람)", text):
+        return None
+    for pattern, command in PC_COMMAND_PATTERNS:
+        if re.search(pattern, lowered):
+            return command, {}
+    return None
+
+
+def judge_pc_command(text: str, urgency: str = "normal") -> dict[str, Any] | None:
+    """Korean PC control phrase -> one ``pc_control`` action, else None.
+
+    Confirm-tier commands get a question as reply_text; the overlay asks it and waits
+    for a spoken "예" before running anything.
+    """
+    from backend.pc_control import ALLOWED_FOLDERS, COMMAND_LABELS, needs_confirmation
+
+    found = _detect_pc_command(text)
+    if not found:
+        return None
+    command, extra = found
+    label = COMMAND_LABELS[command]
+    if command == "open_folder":
+        label = f"{ALLOWED_FOLDERS[extra['folder']][0]} 폴더 열기"
+    confirm = needs_confirmation(command)
+    if command == "type_text":
+        reply = f"'{extra['text']}'{_eul_reul(extra['text'])} 지금 창에 입력할까요? 네 또는 취소라고 말씀해 주세요."
+    elif confirm:
+        reply = f"{label}{_eul_reul(label)} 실행할까요? 네 또는 취소라고 말씀해 주세요."
+    else:
+        reply = f"네, {label}."
+    action = {
+        "id": f"act_pc_{int(time.time() * 1000)}",
+        "type": "pc_control",
+        "plugin": "PC 제어",
+        "title": label,
+        "detail": "음성 승인 후 실행합니다" if confirm else "안전한 명령이라 바로 실행합니다",
+        "payload": {"command": command, "confirm": confirm, **extra},
+    }
+    return _command_result(
+        text, "pc_control", [action], f"PC 제어 요청('{label}')이 감지되었습니다.", reply, urgency
+    )
 
 
 def _eul_reul(word: str) -> str:
@@ -750,7 +832,8 @@ def _normalize_llm_result(parsed: dict[str, Any], transcript: str, engine_name: 
             "payload": a.get("payload", {}),
         }
         for idx, a in enumerate(raw_actions)
-        if isinstance(a, dict)
+        # PC control only ever comes from the deterministic Korean parser, never from an LLM.
+        if isinstance(a, dict) and a.get("type") != "pc_control"
     ]
     return {
         "engine": engine_name,
@@ -892,6 +975,10 @@ def judge_utterance(
     cleaned = (transcript or "").strip()
     if not cleaned:
         raise ValueError("분석할 발화 내용이 비어 있습니다.")
+
+    pc_command = judge_pc_command(cleaned)  # deterministic on every engine, never LLM-generated
+    if pc_command is not None:
+        return pc_command
 
     if engine == "gemini" or (engine == "auto" and gemini_api_key):
         try:
