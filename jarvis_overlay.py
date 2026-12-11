@@ -54,19 +54,36 @@ from PySide6.QtWidgets import (
 )
 
 from backend.judgment_engine import judge_utterance
-from backend.native_voice import NativeVoiceRecorder, list_input_devices, speak_text_async
+from backend.native_voice import (
+    NativeVoiceRecorder,
+    OfflineWakeListener,
+    list_input_devices,
+    speak_text_async,
+)
 from backend.storage import LocalStorage
 from backend.wake_word import (
     AssistantState,
     WakeWordStateMachine,
     build_wake_machine,
     default_wake_settings,
+    is_openwakeword_available,
     normalize_wake_settings,
 )
 
 WAKE_PROMPT_TEXT = "네, 말씀하세요..."
 WAKE_TIMEOUT_POLL_MS = 500
 WAKE_RELISTEN_DELAY_MS = 350
+# Error recovery (Phase 3): hard failures (mic/module/judgment errors) back off
+# 1.5s, 3s, 6s ... up to 30s so a broken microphone never makes the loop spin.
+WAKE_ERROR_BACKOFF_BASE_MS = 1500
+WAKE_ERROR_BACKOFF_MAX_MS = 30000
+HARD_RECORDER_ERROR_PREFIXES = ("마이크 접근 실패", "마이크 모듈")
+
+WAKE_ENGINE_LABELS = (
+    ("transcript", "음성 인식(STT) 전사 방식 — 기본"),
+    ("openwakeword", "openWakeWord 오프라인 ONNX (선택 설치 필요)"),
+    ("auto", "자동 (openWakeWord 설치 시 오프라인, 아니면 전사)"),
+)
 
 
 def get_data_root() -> Path:
@@ -91,6 +108,7 @@ def load_config() -> dict[str, Any]:
         "wakeWordEnabled": False,
         "wakeWords": list(default_wake_settings()["wakeWords"]),
         "wakeWordSensitivity": default_wake_settings()["sensitivity"],
+        "wakeWordEngine": default_wake_settings()["engine"],
     }
     try:
         if CONFIG_PATH.exists():
@@ -146,6 +164,8 @@ class WorkerSignals(QObject):
     recording_done = Signal()
     tts_started = Signal()
     tts_finished = Signal()
+    offline_wake = Signal(object, bytes)  # (WakeWordMatch, preroll_pcm) from OfflineWakeListener
+    offline_error = Signal(str)
 
 
 def wake_settings_from_config(config: dict[str, Any]) -> dict[str, Any]:
@@ -155,13 +175,19 @@ def wake_settings_from_config(config: dict[str, Any]) -> dict[str, Any]:
         "wakeWords": config.get("wakeWords") or default_wake_settings()["wakeWords"],
         "sensitivity": config.get("wakeWordSensitivity", default_wake_settings()["sensitivity"]),
         "prefixOnly": True,
+        "engine": config.get("wakeWordEngine", default_wake_settings()["engine"]),
     }
 
 
-def build_overlay_wake_machine(config: dict[str, Any]) -> WakeWordStateMachine:
+def build_overlay_wake_machine(
+    config: dict[str, Any],
+    force_transcript: bool = False,
+) -> WakeWordStateMachine:
     settings, _ = normalize_wake_settings(wake_settings_from_config(config))
     if settings is None:  # corrupted config.json -> fall back to defaults, keep ON/OFF flag
         settings = {**default_wake_settings(), "enabled": bool(config.get("wakeWordEnabled", False))}
+    if force_transcript:
+        settings = {**settings, "engine": "transcript"}
     return build_wake_machine(settings)
 
 
@@ -275,6 +301,26 @@ class SettingsDialog(QDialog):
         )
         layout.addWidget(self.wake_sensitivity)
 
+        # Wake word engine (Phase 3)
+        oww_ready = is_openwakeword_available()
+        layout.addWidget(QLabel("호출어 엔진"))
+        self.wake_engine_combo = QComboBox()
+        for value, label in WAKE_ENGINE_LABELS:
+            self.wake_engine_combo.addItem(label, value)
+        engine_idx = self.wake_engine_combo.findData(config.get("wakeWordEngine", "transcript"))
+        if engine_idx >= 0:
+            self.wake_engine_combo.setCurrentIndex(engine_idx)
+        layout.addWidget(self.wake_engine_combo)
+        self.wake_engine_note = QLabel(
+            "openWakeWord 설치됨 — 오프라인으로 호출어를 감지합니다 (영어 'hey jarvis' 모델)."
+            if oww_ready
+            else "openWakeWord 미설치 — 오프라인 엔진을 골라도 전사 방식으로 자동 전환됩니다. "
+            "(pip install openwakeword onnxruntime)"
+        )
+        self.wake_engine_note.setWordWrap(True)
+        self.wake_engine_note.setStyleSheet("color: #64748b; font-size: 11px;")
+        layout.addWidget(self.wake_engine_note)
+
         btn_row = QHBoxLayout()
         btn_row.setContentsMargins(0, 8, 0, 0)
         btn_row.addStretch()
@@ -293,6 +339,7 @@ class SettingsDialog(QDialog):
             "enabled": self.wake_check.isChecked(),
             "wakeWords": words,
             "sensitivity": round(float(self.wake_sensitivity.value()), 2),
+            "engine": self.wake_engine_combo.currentData(),
         }
 
     def accept(self) -> None:
@@ -314,6 +361,7 @@ class SettingsDialog(QDialog):
             "wakeWordEnabled": settings["enabled"],
             "wakeWords": settings["wakeWords"],
             "wakeWordSensitivity": settings["sensitivity"],
+            "wakeWordEngine": settings["engine"],
         }
 
 
@@ -687,14 +735,23 @@ class JarvisOverlayApp(QWidget):
         self.signals.recording_done.connect(self._on_recording_done)
         self.signals.tts_started.connect(self._on_tts_started)
         self.signals.tts_finished.connect(self._on_tts_finished)
+        self.signals.offline_wake.connect(self._on_offline_wake)
+        self.signals.offline_error.connect(self._on_offline_error)
 
         self.recorder = self._build_recorder()
 
-        # Wake word (Phase 2): "manual" = orb click / menu, "wake" = continuous standby loop
+        # Wake word (Phase 2/3). Listen sources:
+        #   "manual"  = orb click / menu (Phase 1 behaviour)
+        #   "wake"    = transcript-engine standby loop (records + STT, re-armed continuously)
+        #   "command" = one follow-up command capture after an offline (openWakeWord) detection
+        self._offline_disabled = False  # set when the offline engine failed at runtime
         self.wake_sm = self._build_wake_machine()
+        self.offline_listener: OfflineWakeListener | None = None
         self._listen_source = "manual"
         self._pending_manual_listen = False
         self._wake_capture_started = time.monotonic()
+        self._wake_error_streak = 0
+        self._wake_resume_at = 0.0
 
         self._place_initial_position()
         self._setup_tray()
@@ -706,6 +763,7 @@ class JarvisOverlayApp(QWidget):
         self.wake_timer = QTimer(self)
         self.wake_timer.timeout.connect(self._check_wake_timeout)
         self.wake_timer.start(WAKE_TIMEOUT_POLL_MS)
+        QApplication.instance().aboutToQuit.connect(self._stop_offline_listener)
 
         if self._wake_enabled():
             QTimer.singleShot(800, self._schedule_wake_listen)
@@ -715,23 +773,78 @@ class JarvisOverlayApp(QWidget):
     # ------------------------------------------------------------------
 
     def _build_wake_machine(self) -> WakeWordStateMachine:
-        return build_overlay_wake_machine(self.config)
+        return build_overlay_wake_machine(self.config, force_transcript=self._offline_disabled)
+
+    def _rebuild_wake_machine(self) -> None:
+        """Apply new settings: fresh state machine, offline listener restarted if needed."""
+        self._stop_offline_listener()
+        self.wake_sm = self._build_wake_machine()
+        self._wake_error_streak = 0
+        self._wake_resume_at = 0.0
 
     def _wake_enabled(self) -> bool:
         return bool(self.config.get("wakeWordEnabled", False))
 
+    def _uses_offline_engine(self) -> bool:
+        return getattr(self.wake_sm, "engine_name", "transcript") == "openwakeword"
+
     def _set_wake_enabled(self, enabled: bool) -> None:
         self.config["wakeWordEnabled"] = bool(enabled)
         save_config(self.config)
-        self.wake_sm = self._build_wake_machine()
+        self._rebuild_wake_machine()
         self._update_wake_tray_text()
         if enabled:
             self.drawer.set_status(self._wake_idle_text())
             self._schedule_wake_listen()
         else:
-            if self.recorder.is_recording and self._listen_source == "wake":
+            if self.recorder.is_recording and self._listen_source in ("wake", "command"):
                 self.recorder.stop()
             self.drawer.set_status("호출어 대기를 껐습니다. 오브를 클릭해 말씀하세요.")
+
+    # --- offline (openWakeWord) listener -------------------------------------
+
+    def _stop_offline_listener(self) -> None:
+        if self.offline_listener is not None:
+            self.offline_listener.stop()
+            self.offline_listener = None
+
+    def _pause_offline_listener(self) -> None:
+        if self.offline_listener is not None:
+            self.offline_listener.pause()
+
+    def _ensure_offline_listener(self) -> None:
+        if self.offline_listener is None:
+            self.offline_listener = OfflineWakeListener(
+                engine=self.wake_sm.engine,
+                on_detected=self.signals.offline_wake.emit,
+                on_error=self.signals.offline_error.emit,
+                device_index=self.config.get("micDeviceIndex"),
+            )
+            self.offline_listener.start()
+        else:
+            self.offline_listener.resume()
+
+    def _on_offline_wake(self, match: Any, _preroll: bytes) -> None:
+        if not self._wake_enabled() or self.mode != "standby" or self.recorder.is_recording:
+            return
+        res = self.wake_sm.on_wake_detected(match)
+        if res.get("action") != "prompt_command":
+            return
+        # Hand the microphone to the normal recorder for one follow-up command.
+        self._pause_offline_listener()
+        self._show_wake_prompt()
+        self._listen_source = "command"
+        self._wake_capture_started = time.monotonic()
+        self.recorder = self._build_recorder()
+        self.mode = "listening"
+        self.recorder.start()
+
+    def _on_offline_error(self, msg: str) -> None:
+        # The offline engine is optional: fall back to transcript matching instead of dying.
+        self._offline_disabled = True
+        self._rebuild_wake_machine()
+        self.drawer.set_status(f"{msg} — 전사 방식 호출어로 전환합니다.")
+        self._schedule_wake_listen(WAKE_ERROR_BACKOFF_BASE_MS)
 
     def _toggle_wake_word(self) -> None:
         self._set_wake_enabled(not self._wake_enabled())
@@ -753,10 +866,18 @@ class JarvisOverlayApp(QWidget):
             QTimer.singleShot(delay_ms, self._start_wake_listen)
 
     def _start_wake_listen(self) -> None:
-        """(Re)start the background recorder while idle so the wake word can be heard."""
+        """(Re)arm wake word listening while idle (offline listener or STT standby loop)."""
         if not self._wake_enabled() or self.recorder.is_recording:
             return
         if self.mode != "standby" or self.wake_sm.state == AssistantState.SPEAKING:
+            return
+        remaining = self._wake_resume_at - time.monotonic()
+        if remaining > 0:  # error backoff in effect
+            QTimer.singleShot(int(remaining * 1000) + 10, self._start_wake_listen)
+            return
+        if self._uses_offline_engine():
+            self._listen_source = "wake"
+            self._ensure_offline_listener()
             return
         self._listen_source = "wake"
         self._wake_capture_started = time.monotonic()
@@ -764,10 +885,24 @@ class JarvisOverlayApp(QWidget):
         self.mode = "wake"
         self.recorder.start()
 
+    def _note_wake_success(self) -> None:
+        self._wake_error_streak = 0
+        self._wake_resume_at = 0.0
+
+    def _wake_backoff_ms(self) -> int:
+        """Register one hard failure and return the delay before the loop may re-arm."""
+        self._wake_error_streak += 1
+        delay = min(
+            WAKE_ERROR_BACKOFF_BASE_MS * (2 ** (self._wake_error_streak - 1)),
+            WAKE_ERROR_BACKOFF_MAX_MS,
+        )
+        self._wake_resume_at = time.monotonic() + delay / 1000.0
+        return delay
+
     def _check_wake_timeout(self) -> None:
         if not self._wake_enabled():
             return
-        if self.recorder.is_recording and self._listen_source == "wake":
+        if self.recorder.is_recording and self._listen_source in ("wake", "command"):
             # A capture is in progress: STT latency must not eat the 4s command window.
             # The transcript is evaluated at the capture's start time instead.
             return
@@ -782,14 +917,18 @@ class JarvisOverlayApp(QWidget):
             self.drawer.input_box.setText(command)
             self.run_judgment(command)
         elif action == "prompt_command":
-            self.drawer.set_status(WAKE_PROMPT_TEXT)
-            if not self.drawer.isVisible():
-                self.drawer.show()
-                self._dock_drawer()
-            QApplication.beep()
+            self._show_wake_prompt()
         # "ignored" -> stay quietly in standby; the loop re-arms on recording_done.
 
+    def _show_wake_prompt(self) -> None:
+        self.drawer.set_status(WAKE_PROMPT_TEXT)
+        if not self.drawer.isVisible():
+            self.drawer.show()
+            self._dock_drawer()
+        QApplication.beep()
+
     def _on_tts_started(self) -> None:
+        self._pause_offline_listener()
         self.wake_sm.on_tts_start()
 
     def _on_tts_finished(self) -> None:
@@ -884,6 +1023,7 @@ class JarvisOverlayApp(QWidget):
                 self._pending_manual_listen = True
             self.recorder.stop()
             return
+        self._pause_offline_listener()  # the manual recorder owns the microphone now
         self._listen_source = "manual"
         self.recorder = self._build_recorder()
         self.mode = "listening"
@@ -954,9 +1094,10 @@ class JarvisOverlayApp(QWidget):
             was_enabled = self._wake_enabled()
             self.config.update(dlg.get_values())
             save_config(self.config)
-            self.wake_sm = self._build_wake_machine()
+            self._offline_disabled = False  # let a newly chosen/installed engine be retried
+            self._rebuild_wake_machine()
             self._update_wake_tray_text()
-            if was_enabled and not self._wake_enabled() and self._listen_source == "wake":
+            if was_enabled and not self._wake_enabled() and self._listen_source in ("wake", "command"):
                 if self.recorder.is_recording:
                     self.recorder.stop()
             self.drawer.set_status("설정을 저장했습니다. 바로 음성 인식을 테스트해 보세요.")
@@ -973,6 +1114,7 @@ class JarvisOverlayApp(QWidget):
         self.drawer.set_status(text, is_listening=self.recorder.is_recording)
 
     def _on_transcript_ready(self, text: str) -> None:
+        self._note_wake_success()
         # Wake word OFF, or an explicit orb click: behave exactly like Phase 1.
         if not self._wake_enabled() or self._listen_source == "manual":
             self.drawer.input_box.setText(text)
@@ -982,6 +1124,7 @@ class JarvisOverlayApp(QWidget):
 
     def _on_judgment_ready(self, result: dict[str, Any]) -> None:
         self.mode = "standby"
+        self._note_wake_success()
         self.wake_sm.finish_processing(has_tts=False)
         self.drawer.show_judgment(result)
         self.drawer.set_status("판단이 완료되었습니다")
@@ -997,10 +1140,33 @@ class JarvisOverlayApp(QWidget):
             self._schedule_wake_listen()
 
     def _on_error_text(self, msg: str) -> None:
+        was_analyzing = self.mode == "analyzing"
+        source = self._listen_source
         self.mode = "standby"
-        if self.wake_sm.state == AssistantState.PROCESSING:
-            self.wake_sm.finish_processing(has_tts=False)
-        self.drawer.set_status(msg, is_listening=False)
+
+        # Never leave the machine stuck in PROCESSING / LISTENING_COMMAND after a failure.
+        if self.wake_sm.state in (
+            AssistantState.PROCESSING,
+            AssistantState.LISTENING_COMMAND,
+            AssistantState.WAKE_DETECTED,
+        ):
+            self.wake_sm.reset()
+
+        hard = was_analyzing or msg.startswith(HARD_RECORDER_ERROR_PREFIXES)
+        # "No speech" style errors from the silent background loop are expected: stay quiet.
+        if not (self._wake_enabled() and source == "wake" and not hard):
+            self.drawer.set_status(msg, is_listening=False)
+
+        if not self._wake_enabled():
+            return
+        if hard:
+            # Judgment failures and mic/device failures: re-arm with exponential backoff so a
+            # broken microphone cannot make the loop spin.
+            delay = self._wake_backoff_ms()
+            self.drawer.set_status(f"{msg} — {delay / 1000:.1f}초 후 호출어 대기를 다시 시작합니다.")
+            self._schedule_wake_listen(delay)
+        else:
+            self._schedule_wake_listen()
 
     def _on_recording_done(self) -> None:
         if self.mode in ("listening", "wake"):

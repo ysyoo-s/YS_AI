@@ -184,6 +184,13 @@
           step="0.05"
           value="0.75"
         />
+        <label for="wake-engine-select">호출어 엔진</label>
+        <select id="wake-engine-select" class="form-input">
+          <option value="transcript">음성 인식(STT) 전사 방식 — 기본</option>
+          <option value="openwakeword">openWakeWord 오프라인 ONNX (선택 설치)</option>
+          <option value="auto">자동 (설치되어 있으면 오프라인)</option>
+        </select>
+        <p id="wake-engine-status" class="form-help wake-engine-status"></p>
         <p id="wake-settings-help" class="form-help">
           호출어 뒤에 바로 명령을 붙여 말해도 됩니다. 예: "자비스, 내일 3시 회의 잡아줘"
         </p>
