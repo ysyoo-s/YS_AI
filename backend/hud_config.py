@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
@@ -104,6 +105,83 @@ def load_hud_config(stored: Any) -> dict[str, Any]:
         return validate_hud_config(stored)
     except ValueError:
         return default_hud_config()
+
+
+def theme_css(theme: dict[str, Any]) -> dict[str, str]:
+    """Qt stylesheet colour values for a validated theme (``$name`` placeholders in the overlay)."""
+
+    def rgba(hex_color: str, alpha: float) -> str:
+        r, g, b = (int(hex_color[i:i + 2], 16) for i in (1, 3, 5))
+        return f"rgba({r}, {g}, {b}, {max(0, min(255, round(alpha)))})"
+
+    shell = 255 * float(theme["opacity"])
+    return {
+        "bg_top": rgba(theme["bg"], shell),
+        "bg_bottom": rgba(theme["bg"], shell * 0.97),
+        "border": rgba(theme["border"], 160),
+        "text": theme["text"],
+        "accent": theme["accent"],
+        "accent_soft": rgba(theme["accent"], 30),
+        "accent_line": rgba(theme["accent"], 170),
+    }
+
+
+def format_system_stats(stats: dict[str, Any]) -> str:
+    if not stats.get("available"):
+        return "시스템 상태: psutil 미설치"
+    parts = [f"CPU {stats['cpuPercent']:.0f}%", f"RAM {stats['ramPercent']:.0f}%"]
+    if stats.get("batteryPercent") is not None:
+        parts.append(f"배터리 {stats['batteryPercent']}%")
+    return " · ".join(parts)
+
+
+def format_expense_summary(summary: dict[str, Any]) -> str:
+    return f"오늘 지출 {int(summary.get('total', 0)):,}원 · {int(summary.get('count', 0))}건"
+
+
+# ---------------------------------------------------------------- 3D holographic avatar geometry
+# Pure math so it is testable without Qt; jarvis_overlay only projects and paints it.
+
+_PHI = (1 + 5 ** 0.5) / 2
+_RAW_ICOSA = [(0, s1, s2 * _PHI) for s1 in (-1, 1) for s2 in (-1, 1)] + \
+    [(s1, s2 * _PHI, 0) for s1 in (-1, 1) for s2 in (-1, 1)] + \
+    [(s2 * _PHI, 0, s1) for s1 in (-1, 1) for s2 in (-1, 1)]
+_NORM = (1 + _PHI ** 2) ** 0.5
+ICOSA_VERTICES: tuple[tuple[float, float, float], ...] = tuple(
+    (x / _NORM, y / _NORM, z / _NORM) for x, y, z in _RAW_ICOSA
+)
+# Raw edge length is 2: every vertex pair at that distance is an edge (30 of them).
+ICOSA_EDGES: tuple[tuple[int, int], ...] = tuple(
+    (i, j)
+    for i in range(12)
+    for j in range(i + 1, 12)
+    if abs(sum((a - b) ** 2 for a, b in zip(_RAW_ICOSA[i], _RAW_ICOSA[j])) - 4.0) < 1e-9
+)
+
+
+def rotate_point(p: tuple[float, float, float], ax: float, ay: float, az: float = 0.0) -> tuple[float, float, float]:
+    """Rotate around X, then Y, then Z (radians)."""
+    x, y, z = p
+    y, z = y * math.cos(ax) - z * math.sin(ax), y * math.sin(ax) + z * math.cos(ax)
+    x, z = x * math.cos(ay) + z * math.sin(ay), -x * math.sin(ay) + z * math.cos(ay)
+    x, y = x * math.cos(az) - y * math.sin(az), x * math.sin(az) + y * math.cos(az)
+    return x, y, z
+
+
+def project_point(p: tuple[float, float, float], cx: float, cy: float, scale: float,
+                  camera: float = 3.2) -> tuple[float, float, float]:
+    """Perspective projection to screen (x, y) plus depth in 0..1 (1 = nearest)."""
+    x, y, z = p
+    f = camera / (camera - z)
+    return cx + x * scale * f, cy + y * scale * f, (z + 1.0) / 2.0
+
+
+def orbit_ring(tilt_x: float, tilt_y: float, segments: int = 48) -> list[tuple[float, float, float]]:
+    """Unit circle in the XY plane, tilted in 3D (one ring of the 3-axis orbit)."""
+    return [
+        rotate_point((math.cos(2 * math.pi * k / segments), math.sin(2 * math.pi * k / segments), 0.0), tilt_x, tilt_y)
+        for k in range(segments + 1)
+    ]
 
 
 def get_system_stats() -> dict[str, Any]:
