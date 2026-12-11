@@ -69,6 +69,8 @@ _RATE_PATTERN = re.compile(r"^[+-]\d{1,3}%$")
 
 _logger = logging.getLogger("ys_ai.voice")
 _mci_lock = threading.Lock()  # one MCI playback at a time (aliases are process-global)
+_stop_event = threading.Event()  # set by stop_speaking(), cleared when the next reply starts
+_playback: dict[str, Any] = {"alias": None, "send": None, "proc": None}  # what stop_speaking() can cut
 
 
 def resolve_tts_voice(voice: Any) -> str:
@@ -157,11 +159,15 @@ def play_mp3_blocking(path: str, *, platform_name: str | None = None, mci: Any =
                 send = ctypes.windll.winmm.mciSendStringW  # type: ignore[attr-defined]
             alias = f"ys_tts_{threading.get_ident()}_{int(time.time() * 1000)}"
             with _mci_lock:
+                if _stop_event.is_set():
+                    return False
                 if send(f'open "{path}" type mpegvideo alias {alias}', None, 0, None) != 0:
                     return False
+                _playback.update(alias=alias, send=send)
                 try:
                     return send(f"play {alias} wait", None, 0, None) == 0
                 finally:
+                    _playback.update(alias=None, send=None)
                     send(f"close {alias}", None, 0, None)  # releases the file so it can be deleted
         except Exception as exc:
             _logger.info("MP3 재생 실패: %s", exc)
@@ -186,15 +192,45 @@ def speak_with_system_voice(text: str, *, platform_name: str | None = None) -> N
             f"$s.Speak('{escaped}')"
         )
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        subprocess.run(
-            ["powershell", "-NoProfile", "-Command", ps_cmd],
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=creationflags,
-        )
+        cmd = ["powershell", "-NoProfile", "-Command", ps_cmd]
     elif system == "Darwin":
-        subprocess.run(["say", text], check=False)
+        cmd, creationflags = ["say", text], 0
+    else:
+        return
+    if _stop_event.is_set():
+        return
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=creationflags
+    )
+    _playback["proc"] = proc  # stop_speaking() terminates it
+    try:
+        proc.wait()
+    finally:
+        _playback["proc"] = None
+
+
+def stop_speaking() -> bool:
+    """Cut off the current reply now (orb click / Esc / hotkey). True if something was playing.
+
+    Stops the MCI neural playback or kills the SAPI5 process; the speaking thread then
+    finishes normally (on_end still runs) and skips its system-voice fallback.
+    """
+    _stop_event.set()
+    stopped = False
+    alias, send = _playback.get("alias"), _playback.get("send")
+    if alias and send is not None:
+        try:
+            stopped = send(f"stop {alias}", None, 0, None) == 0
+        except Exception as exc:
+            _logger.info("MCI 중단 실패: %s", exc)
+    proc = _playback.get("proc")
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+            stopped = True
+        except OSError as exc:
+            _logger.info("시스템 음성 중단 실패: %s", exc)
+    return stopped
 
 
 def speak_text_blocking(
@@ -216,6 +252,7 @@ def speak_text_blocking(
     cleaned = (text or "").strip()
     if not cleaned:
         return "none"
+    _stop_event.clear()
     if on_start is not None:
         try:
             on_start()
@@ -230,7 +267,9 @@ def speak_text_blocking(
             path = synthesize(cleaned, voice_name, rate)
             if path and play(path):
                 used = "neural"
-        if used != "neural":
+        if _stop_event.is_set():
+            used = "stopped"
+        elif used != "neural":
             speak_system(cleaned)
             used = "system"
     except Exception as exc:

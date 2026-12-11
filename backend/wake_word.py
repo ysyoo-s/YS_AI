@@ -365,6 +365,24 @@ class AssistantState(str, Enum):
     LISTENING_COMMAND = "listening_command"
     PROCESSING = "processing"
     SPEAKING = "speaking"
+    AWAITING_CONFIRMATION = "awaiting_confirmation"
+
+
+CONFIRM_TIMEOUT_SECONDS = 8.0
+CONFIRM_YES_WORDS = ("응", "예", "네", "그래", "실행해", "확인", "해줘", "좋아")
+CONFIRM_NO_WORDS = ("아니", "취소", "그만", "안해", "안 해", "하지마", "하지 마", "싫어")
+
+
+def classify_confirmation(transcript: str) -> Optional[str]:
+    """Spoken reply to "…할까요?": "yes", "no" or None (unclear). A "no" word always wins."""
+    text = (transcript or "").strip().lower()
+    if not text:
+        return None
+    if any(word in text for word in CONFIRM_NO_WORDS):
+        return "no"
+    if any(word in text for word in CONFIRM_YES_WORDS):
+        return "yes"
+    return None
 
 
 class WakeWordStateMachine:
@@ -385,12 +403,37 @@ class WakeWordStateMachine:
         self._last_trigger_ts: float = -1e9
         self._listening_since_ts: float = 0.0
         self._tts_ended_ts: float = -1e9
+        self.pending_action: Optional[Dict[str, Any]] = None
+        self._confirm_since_ts: float = 0.0
 
     def set_enabled(self, enabled: bool) -> None:
         """Toggle wake word listening ON/OFF (privacy control)."""
         self.enabled = bool(enabled)
-        if not self.enabled:
+        if not self.enabled and self.pending_action is None:
             self.state = AssistantState.IDLE
+
+    # -- spoken confirmation ("창을 닫을까요?" -> "예") -------------------------------
+    # Works whether or not the wake word is enabled: it answers an explicit question.
+
+    def request_confirmation(self, action: Dict[str, Any], now: Optional[float] = None) -> None:
+        """Hold ``action`` until a yes/no reply; the 8s window restarts when the question's TTS ends."""
+        self.pending_action = action
+        self._confirm_since_ts = now if now is not None else self._clock()
+        self.state = AssistantState.AWAITING_CONFIRMATION
+
+    def answer_confirmation(self, transcript: str, now: Optional[float] = None) -> Dict[str, Any]:
+        ts = now if now is not None else self._clock()
+        if self.check_timeout(ts) or self.pending_action is None:
+            return {"action": "ignored", "reason": "no_pending_confirmation", "state": self.state.value}
+        verdict = classify_confirmation(transcript)
+        if verdict is None:
+            return {"action": "ignored", "reason": "unclear_confirmation", "state": self.state.value}
+        pending, self.pending_action = self.pending_action, None
+        if verdict == "yes":
+            self.state = AssistantState.PROCESSING
+            return {"action": "confirmed", "pending": pending, "state": self.state.value}
+        self.state = AssistantState.IDLE
+        return {"action": "cancelled", "pending": pending, "state": self.state.value}
 
     def on_tts_start(self, now: Optional[float] = None) -> None:
         """Enter SPEAKING state to suppress self-triggering from speaker output."""
@@ -401,6 +444,10 @@ class WakeWordStateMachine:
         """Leave SPEAKING state and record timestamp for post-TTS echo cooldown."""
         ts = now if now is not None else self._clock()
         self._tts_ended_ts = ts
+        if self.pending_action is not None:  # the question was just asked: wait for the answer
+            self.state = AssistantState.AWAITING_CONFIRMATION
+            self._confirm_since_ts = ts
+            return
         self.state = AssistantState.IDLE
 
     def finish_processing(self, has_tts: bool = False, now: Optional[float] = None) -> None:
@@ -411,8 +458,15 @@ class WakeWordStateMachine:
             self.state = AssistantState.IDLE
 
     def check_timeout(self, now: Optional[float] = None) -> bool:
-        """Return True and reset to IDLE if LISTENING_COMMAND timed out."""
+        """Return True and reset to IDLE if LISTENING_COMMAND or a confirmation timed out."""
         ts = now if now is not None else self._clock()
+        if (
+            self.state == AssistantState.AWAITING_CONFIRMATION
+            and (ts - self._confirm_since_ts) >= CONFIRM_TIMEOUT_SECONDS
+        ):
+            self.pending_action = None
+            self.state = AssistantState.IDLE
+            return True
         if (
             self.state == AssistantState.LISTENING_COMMAND
             and (ts - self._listening_since_ts) >= self.config.command_timeout_seconds
@@ -513,6 +567,7 @@ class WakeWordStateMachine:
 
     def reset(self) -> None:
         """Force IDLE (e.g. after a recording/judgment error) without touching cooldowns."""
+        self.pending_action = None
         self.state = AssistantState.IDLE
 
 

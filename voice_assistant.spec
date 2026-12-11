@@ -30,6 +30,7 @@ hiddenimports = [
     "backend.startup",
     "backend.app_logging",
     "backend.hud_config",
+    "backend.pc_control",
     "psutil",
     "speech_recognition",
     "numpy",

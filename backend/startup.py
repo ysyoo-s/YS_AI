@@ -103,3 +103,86 @@ def set_startup_enabled(
     except OSError as exc:
         return False, f"시작 프로그램 해제 실패: {exc}"
     return True, "Windows 시작 시 자동 실행을 껐습니다."
+
+
+# ---------------------------------------------------------------------------
+# Elevated auto start (Task Scheduler, "run with highest privileges")
+#
+# A logon task with /RL HIGHEST starts YS AI as administrator without a UAC prompt, so
+# voice commands also reach elevated windows (UIPI). Creating the task needs admin once:
+# from a normal process the schtasks call is relaunched through ShellExecuteW "runas".
+# shortcut: schtasks defaults apply (AC power only, 72h limit), switch to /XML if laptops miss it
+# ---------------------------------------------------------------------------
+
+TASK_NAME = "VoiceAIAssistant"
+_CREATE_NO_WINDOW = 0x08000000
+
+
+def build_schtasks_args(enabled: bool, command: str | None = None) -> list[str]:
+    if enabled:
+        cmd = command or build_startup_command()
+        return ["schtasks", "/Create", "/TN", TASK_NAME, "/TR", cmd, "/SC", "ONLOGON", "/RL", "HIGHEST", "/F"]
+    return ["schtasks", "/Delete", "/TN", TASK_NAME, "/F"]
+
+
+def _run(args: list[str]) -> Any:
+    import subprocess  # noqa: PLC0415
+
+    return subprocess.run(args, capture_output=True, text=True, creationflags=_CREATE_NO_WINDOW, check=False)
+
+
+def relaunch_as_admin(args: list[str], *, shell_execute: Any = None) -> bool:
+    """Run ``args`` elevated via ShellExecuteW "runas" (shows one UAC prompt). True if launched."""
+    import subprocess  # noqa: PLC0415
+
+    if shell_execute is None:
+        import ctypes  # noqa: PLC0415
+
+        shell_execute = ctypes.windll.shell32.ShellExecuteW
+    params = subprocess.list2cmdline(args[1:])
+    return int(shell_execute(None, "runas", args[0], params, None, 0)) > 32  # SW_HIDE; >32 = launched
+
+
+def is_elevated_startup_enabled(*, platform: str | None = None, runner: Any = None) -> bool:
+    if not _is_windows(platform):
+        return False
+    try:
+        return (runner or _run)(["schtasks", "/Query", "/TN", TASK_NAME]).returncode == 0
+    except OSError:
+        return False
+
+
+def set_elevated_startup_enabled(
+    enabled: bool,
+    command: str | None = None,
+    *,
+    platform: str | None = None,
+    runner: Any = None,
+    elevated: bool | None = None,
+    shell_execute: Any = None,
+) -> tuple[bool, str]:
+    """Create / delete the elevated logon task. Returns (ok, message); never raises.
+
+    Not elevated: asks for UAC approval once and returns immediately, so the caller
+    should re-check is_elevated_startup_enabled() a moment later.
+    """
+    if not _is_windows(platform):
+        return False, NON_WINDOWS_MESSAGE
+    args = build_schtasks_args(enabled, command)
+    if elevated is None:
+        from backend.pc_control import is_process_elevated  # noqa: PLC0415
+
+        elevated = is_process_elevated(platform=platform)
+    done = "관리자 권한 자동 실행을 켰습니다." if enabled else "관리자 권한 자동 실행을 껐습니다."
+    try:
+        if elevated:
+            proc = (runner or _run)(args)
+            if proc.returncode != 0:
+                detail = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "").strip()
+                return False, f"작업 스케줄러 설정 실패: {detail or proc.returncode}"
+            return True, done
+        if not relaunch_as_admin(args, shell_execute=shell_execute):
+            return False, "관리자 승인이 취소되었거나 실행하지 못했습니다."
+    except OSError as exc:
+        return False, f"작업 스케줄러 설정 실패: {exc}"
+    return True, "관리자 승인 창에서 '예'를 누르면 적용됩니다."
