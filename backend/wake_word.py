@@ -600,6 +600,75 @@ def normalize_wake_settings(
     return merged, ""
 
 
+# ---------------------------------------------------------------------------
+# Single source of truth shared by the web app and the desktop overlay:
+# LocalStorage settings table, key "wake_word". The overlay's legacy
+# data/config.json wake keys are migrated once and ignored afterwards.
+# ---------------------------------------------------------------------------
+
+WAKE_WORD_SETTING_KEY = "wake_word"
+
+# shared settings key -> overlay config.json key
+LEGACY_CONFIG_WAKE_KEYS: Dict[str, str] = {
+    "enabled": "wakeWordEnabled",
+    "wakeWords": "wakeWords",
+    "sensitivity": "wakeWordSensitivity",
+    "engine": "wakeWordEngine",
+    "prefixOnly": "wakeWordPrefixOnly",
+}
+
+
+def wake_settings_from_legacy_config(config: Any) -> Dict[str, Any]:
+    """Pick the wake word fields out of an overlay config dict (missing keys skipped)."""
+    if not isinstance(config, dict):
+        return {}
+    return {key: config[cfg_key] for key, cfg_key in LEGACY_CONFIG_WAKE_KEYS.items() if cfg_key in config}
+
+
+def wake_settings_to_config(settings: Dict[str, Any]) -> Dict[str, Any]:
+    """Shared settings -> overlay config keys (for code that still reads config[...])."""
+    return {cfg_key: settings[key] for key, cfg_key in LEGACY_CONFIG_WAKE_KEYS.items() if key in settings}
+
+
+def _safe_wake_settings(raw: Any) -> Dict[str, Any]:
+    """Validate; on any invalid field fall back to defaults (keeping a valid ON/OFF flag)."""
+    settings, _ = normalize_wake_settings(raw if isinstance(raw, dict) else {})
+    if settings is not None:
+        return settings
+    fallback = default_wake_settings()
+    if isinstance(raw, dict) and isinstance(raw.get("enabled"), bool):
+        fallback["enabled"] = raw["enabled"]
+    return fallback
+
+
+def load_shared_wake_settings(storage: Any, legacy_config: Any = None) -> Dict[str, Any]:
+    """Read wake settings from SQLite, migrating the overlay's config.json once.
+
+    - A stored value wins (and a corrupted stored value is repaired with defaults).
+    - Nothing stored yet: legacy config.json fields are validated and saved (1회 마이그레이션);
+      invalid legacy values (e.g. wakeWords ["야"]) fall back to defaults instead of crashing.
+    """
+    saved = storage.get_setting(WAKE_WORD_SETTING_KEY)
+    if isinstance(saved, dict):
+        settings = _safe_wake_settings(saved)
+        if settings != saved:
+            storage.set_setting(WAKE_WORD_SETTING_KEY, settings)
+        return settings
+    settings = _safe_wake_settings(wake_settings_from_legacy_config(legacy_config))
+    storage.set_setting(WAKE_WORD_SETTING_KEY, settings)
+    return settings
+
+
+def save_shared_wake_settings(storage: Any, raw: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Validate a (partial) update against the stored value and persist it."""
+    current = load_shared_wake_settings(storage)
+    settings, error = normalize_wake_settings(raw, base=current)
+    if settings is None:
+        return None, error
+    storage.set_setting(WAKE_WORD_SETTING_KEY, settings)
+    return settings, ""
+
+
 def resolve_wake_engine(
     settings: Dict[str, Any],
     available: Optional[Callable[[], bool]] = None,
