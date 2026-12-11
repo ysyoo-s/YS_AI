@@ -243,6 +243,10 @@ function renderJudgment(result) {
         state.completedActionIds.add(action.id);
         renderJudgment(result);
         showToast(outcome.message);
+        if (action.type === 'query_history' && state.ttsEnabled) speakReply(outcome.message);
+        if (action.type === 'timer_set') startTimerPolling();
+      } else {
+        showToast(outcome.message || '작업을 실행하지 못했습니다.');
       }
     });
   });
@@ -344,6 +348,36 @@ function wakeEngineStatusText() {
       ? ' 미설치라서 전사 방식으로 자동 전환됩니다.'
       : '';
   return `${installed} ${active}${fallback} 브라우저 화면은 항상 전사 방식으로 호출어를 듣습니다.`;
+}
+
+// Timers run in the local Python backend; the page polls for completions while any
+// timer is active so it can show a toast and read the result aloud.
+const TIMER_POLL_MS = 1000;
+let timerPollHandle = null;
+let timerSeenUntil = Date.now() / 1000;
+
+async function pollTimers() {
+  try {
+    const resp = await fetch(`/api/timers?since=${timerSeenUntil}`, { cache: 'no-store' });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    for (const fired of data.fired || []) {
+      timerSeenUntil = Math.max(timerSeenUntil, fired.firedAt);
+      showToast(fired.message);
+      if (state.ttsEnabled) speakReply(fired.message);
+    }
+    if (!(data.active || []).length && timerPollHandle) {
+      clearInterval(timerPollHandle);
+      timerPollHandle = null;
+    }
+  } catch {
+    // Backend unavailable: keep polling quietly until the next tick.
+  }
+}
+
+function startTimerPolling() {
+  if (!state.localBackend || timerPollHandle) return;
+  timerPollHandle = setInterval(pollTimers, TIMER_POLL_MS);
 }
 
 async function loadWakeConfig() {

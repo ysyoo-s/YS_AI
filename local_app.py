@@ -21,6 +21,12 @@ from typing import Any
 
 from backend.judgment_engine import is_ollama_available, judge_utterance
 from backend.storage import LocalStorage
+from backend.desktop_actions import (
+    DESKTOP_ACTION_TYPES,
+    TimerManager,
+    execute_desktop_action,
+    timer_done_message,
+)
 from backend.wake_word import (
     AssistantState,
     build_wake_machine,
@@ -128,8 +134,13 @@ def find_available_port(host: str, preferred_port: int) -> int:
             return 0
 
 
-def make_handler(storage: LocalStorage, asset_dir: Path = ASSET_DIR):
+def make_handler(
+    storage: LocalStorage,
+    asset_dir: Path = ASSET_DIR,
+    timer_manager: TimerManager | None = None,
+):
     wake_service = WakeWordService(storage)
+    timer_manager = timer_manager or TimerManager()
 
     class AssistantRequestHandler(SimpleHTTPRequestHandler):
         def __init__(self, *args: Any, **kwargs: Any):
@@ -175,6 +186,23 @@ def make_handler(storage: LocalStorage, asset_dir: Path = ASSET_DIR):
                 self._send_json(HTTPStatus.OK, wake_service.snapshot())
                 return
 
+            if parsed.path == "/api/timers":
+                query = urllib.parse.parse_qs(parsed.query)
+                try:
+                    since = float((query.get("since") or ["0"])[0])
+                except ValueError:
+                    since = 0.0
+                fired = timer_manager.list_fired(since)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "active": timer_manager.list_active(),
+                        "fired": [{**item, "message": timer_done_message(item)} for item in fired],
+                        "now": time.time(),
+                    },
+                )
+                return
+
             super().do_GET()
 
         def do_POST(self) -> None:
@@ -207,6 +235,16 @@ def make_handler(storage: LocalStorage, asset_dir: Path = ASSET_DIR):
                     action = body.get("action") or {}
                     action_type = action.get("type")
                     payload = action.get("payload") or {}
+
+                    if action_type in DESKTOP_ACTION_TYPES:
+                        # The browser opens search tabs itself (open_url=None); timers run here
+                        # and completions are exposed via GET /api/timers for the page to poll.
+                        result = execute_desktop_action(action, storage=storage, timers=timer_manager)
+                        self._send_json(
+                            HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_REQUEST,
+                            result if result.get("ok") else {**result, "error": result.get("message")},
+                        )
+                        return
 
                     if action_type == "doc_create":
                         saved = storage.save_markdown_note(
@@ -326,9 +364,12 @@ def create_server(
     resolved_data_root = base_dir or DATA_ROOT_DIR
     resolved_asset_dir = asset_dir or ASSET_DIR
     storage = LocalStorage(resolved_data_root)
-    handler_cls = make_handler(storage, asset_dir=resolved_asset_dir)
+    timer_manager = TimerManager()
+    handler_cls = make_handler(storage, asset_dir=resolved_asset_dir, timer_manager=timer_manager)
     bind_port = find_available_port(host, port)
-    return ThreadingHTTPServer((host, bind_port), handler_cls)
+    server = ThreadingHTTPServer((host, bind_port), handler_cls)
+    server.timer_manager = timer_manager  # type: ignore[attr-defined]  # cancel_all() on shutdown
+    return server
 
 
 def main() -> None:
@@ -365,6 +406,7 @@ def main() -> None:
             )
             webview.start()
             server.shutdown()
+            server.timer_manager.cancel_all()
             server.server_close()
             return
         except Exception as exc:
@@ -378,6 +420,7 @@ def main() -> None:
     except KeyboardInterrupt:
         print("\n로컬 앱을 종료합니다.")
     finally:
+        server.timer_manager.cancel_all()
         server.server_close()
 
 

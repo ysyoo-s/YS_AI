@@ -157,6 +157,84 @@ class LocalStorage:
             writer.writerow([date_str, category, amount, memo])
         return path
 
+    # ------------------------------------------------------------------
+    # Local history queries ("오늘 지출 얼마야?", "최근 메모 보여줘")
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _period_matches(day_text: str, period: str, today: datetime) -> bool:
+        if period == "all":
+            return True
+        try:
+            day = datetime.fromisoformat((day_text or "").strip()[:10]).date()
+        except ValueError:
+            return False
+        ref = today.date()
+        if period == "today":
+            return day == ref
+        if period == "week":  # Monday .. today
+            return (ref - timedelta(days=ref.weekday())) <= day <= ref
+        if period == "month":
+            return (day.year, day.month) == (ref.year, ref.month)
+        raise ValueError("조회 기간은 today, week, month, all 중 하나여야 합니다.")
+
+    def summarize_expenses(self, period: str = "today", today: datetime | None = None) -> dict[str, Any]:
+        """Total / count / per-category sums from data/logs/expenses.csv.
+
+        A missing or empty file is not an error: it simply sums to 0원 (0건).
+        """
+        if period not in ("today", "week", "month", "all"):
+            raise ValueError("조회 기간은 today, week, month, all 중 하나여야 합니다.")
+        ref = today or datetime.now()
+        path = self.logs_dir / "expenses.csv"
+        total = 0
+        count = 0
+        by_category: dict[str, int] = {}
+        if path.exists():
+            with path.open("r", encoding="utf-8-sig", newline="") as f:
+                reader = csv.reader(f)
+                for row in reader:
+                    if len(row) < 3 or row[0] == "날짜":
+                        continue
+                    if not self._period_matches(row[0], period, ref):
+                        continue
+                    try:
+                        amount = int(round(float(str(row[2]).replace(",", "").strip() or 0)))
+                    except ValueError:
+                        continue
+                    category = (row[1] or "일반").strip() or "일반"
+                    total += amount
+                    count += 1
+                    by_category[category] = by_category.get(category, 0) + amount
+        return {"period": period, "total": total, "count": count, "byCategory": by_category}
+
+    def search_notes(self, keyword: str = "", limit: int = 5) -> list[dict[str, Any]]:
+        """Newest-first markdown notes whose title/body contains ``keyword`` (all when empty)."""
+        needle = (keyword or "").strip().lower()
+        limit = max(1, min(int(limit or 5), 50))
+        results: list[dict[str, Any]] = []
+        for path in sorted(self.notes_dir.glob("*.md"), key=lambda p: p.name, reverse=True):
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            first = text.splitlines()[0] if text else ""
+            title = first.lstrip("#").strip() or path.stem
+            if needle and needle not in text.lower() and needle not in path.name.lower():
+                continue
+            body = text.split("## 원문 발화", 1)[-1].strip()
+            results.append(
+                {
+                    "title": title,
+                    "name": path.name,
+                    "path": str(path),
+                    "snippet": re.sub(r"\s+", " ", body)[:80],
+                }
+            )
+            if len(results) >= limit:
+                break
+        return results
+
     def save_ics_event(self, title: str, iso_local: str | None, description: str) -> Path:
         try:
             start = datetime.fromisoformat(iso_local) if iso_local else datetime.now() + timedelta(hours=1)

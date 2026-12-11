@@ -22,6 +22,7 @@ hiddenimports = [
     "backend.storage",
     "backend.native_voice",
     "backend.wake_word",
+    "backend.desktop_actions",
     "speech_recognition",
     "numpy",
     *sd_hidden,

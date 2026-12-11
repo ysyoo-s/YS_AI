@@ -32,8 +32,66 @@ function downloadBlob(filename, content, mimeType) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+const SEARCH_URLS = {
+  google: 'https://www.google.com/search?q=',
+  youtube: 'https://www.youtube.com/results?search_query=',
+  naver: 'https://search.naver.com/search.naver?query=',
+};
+
+/** Same encoding as backend build_search_url (quote_plus): spaces become '+'. */
+export function buildSearchUrl(query, engine = 'google') {
+  const base = SEARCH_URLS[engine] || SEARCH_URLS.google;
+  return base + encodeURIComponent(String(query || '').trim()).replace(/%20/g, '+');
+}
+
+/** Actions that only the local Python backend can run (apps, timers, local records). */
+export const LOCAL_ONLY_ACTIONS = ['app_launch', 'timer_set', 'query_history'];
+
+async function postExecute(action) {
+  const resp = await fetch('/api/execute', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action }),
+  });
+  let data = {};
+  try {
+    data = await resp.json();
+  } catch {
+    data = {};
+  }
+  return { ok: resp.ok && data.ok !== false, data };
+}
+
 export async function executePluginAction(action, { useLocalBackend = false } = {}) {
   const payload = action.payload || {};
+
+  if (action.type === 'web_search') {
+    // Open the tab synchronously (inside the click) so popup blockers allow it.
+    const url = payload.url || buildSearchUrl(payload.query, payload.engine);
+    window.open(url, '_blank', 'noopener,noreferrer');
+    return { ok: true, message: '새 탭에서 검색 결과를 열었습니다.' };
+  }
+
+  if (LOCAL_ONLY_ACTIONS.includes(action.type)) {
+    if (!useLocalBackend) {
+      return {
+        ok: false,
+        message: '이 작업은 로컬 앱(local_app.py / .exe)으로 실행했을 때만 사용할 수 있습니다.',
+      };
+    }
+    try {
+      const { ok, data } = await postExecute(action);
+      return {
+        ok,
+        message: data.message || data.error || (ok ? '작업을 처리했습니다.' : '작업을 처리하지 못했습니다.'),
+        timer: data.timer,
+        items: data.items,
+        summary: data.summary,
+      };
+    } catch (err) {
+      return { ok: false, message: `로컬 백엔드 연결 실패: ${err.message}` };
+    }
+  }
 
   if (useLocalBackend && ['doc_create', 'sheet_append', 'calendar_create'].includes(action.type)) {
     try {

@@ -24,7 +24,277 @@ INTENT_LABELS = {
     "expense": "지출 · 데이터 기록",
     "multi_action": "복합 작업",
     "question": "질문 · 확인",
+    "app_launch": "앱 실행",
+    "web_search": "웹 · 유튜브 검색",
+    "timer": "타이머 · 알람",
+    "query_history": "내 기록 조회",
 }
+
+MIN_TIMER_SECONDS = 1
+MAX_TIMER_SECONDS = 24 * 60 * 60
+
+# Spoken app names -> allowlist keys of backend.desktop_actions.ALLOWED_APPS.
+# Longer / more specific names first so "파일 탐색기" wins over partial matches.
+APP_NAME_PATTERNS: tuple[tuple[str, str], ...] = (
+    (r"(메모장|노트패드|notepad)", "notepad"),
+    (r"(계산기|calculator|calc)", "calc"),
+    (r"(파일\s*탐색기|탐색기|내\s*pc|explorer)", "explorer"),
+    (r"(크롬|chrome)", "chrome"),
+    (r"(엣지|edge)", "edge"),
+    (r"(vs\s*code|비주얼\s*스튜디오\s*코드|코드\s*에디터|vscode)", "code"),
+    (r"(터미널|명령\s*프롬프트|파워\s*쉘|파워셸|terminal)", "terminal"),
+)
+APP_LABELS = {
+    "notepad": "메모장",
+    "calc": "계산기",
+    "explorer": "파일 탐색기",
+    "chrome": "크롬",
+    "edge": "엣지",
+    "code": "VS Code",
+    "terminal": "터미널",
+}
+SEARCH_ENGINE_LABELS = {"google": "Google", "youtube": "YouTube", "naver": "네이버"}
+
+_NATIVE_NUMBERS = {
+    "한": 1, "두": 2, "세": 3, "네": 4, "다섯": 5, "여섯": 6, "일곱": 7, "여덟": 8, "아홉": 9, "열": 10,
+    "스무": 20, "삼십": 30, "사십": 40, "오십": 50, "십": 10, "이십": 20,
+}
+_NUM = r"(\d+|열|스무|삼십|사십|오십|이십|십|다섯|여섯|일곱|여덟|아홉|한|두|세|네)"
+
+
+def _to_number(token: str) -> int:
+    return int(token) if token.isdigit() else _NATIVE_NUMBERS.get(token, 0)
+
+
+def parse_korean_duration(text: str) -> int:
+    """Parse a spoken Korean duration into seconds ("1시간 반" -> 5400, "30초" -> 30).
+
+    Returns 0 when no duration is present. Range checks (1s ~ 24h) are the caller's job
+    so an out-of-range request can be answered instead of silently ignored.
+    """
+    src = text or ""
+    total = 0
+    found = False
+
+    hm = re.search(_NUM + r"\s*시간(?:\s*(반))?", src)
+    if hm:
+        total += _to_number(hm.group(1)) * 3600 + (1800 if hm.group(2) else 0)
+        found = True
+    mm = re.search(_NUM + r"\s*분(?:\s*(반))?", src)
+    if mm:
+        total += _to_number(mm.group(1)) * 60 + (30 if mm.group(2) else 0)
+        found = True
+    sm = re.search(_NUM + r"\s*초", src)
+    if sm:
+        total += _to_number(sm.group(1))
+        found = True
+    return total if found else 0
+
+
+def format_duration_ko(seconds: int) -> str:
+    seconds = max(0, int(seconds))
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    parts = []
+    if h:
+        parts.append(f"{h}시간")
+    if m:
+        parts.append(f"{m}분")
+    if s or not parts:
+        parts.append(f"{s}초")
+    return " ".join(parts)
+
+
+def _detect_app(text: str) -> str | None:
+    if not re.search(r"(열어|실행|켜\s*줘|켜$|켜|띄워|시작해)", text):
+        return None
+    lowered = text.lower()
+    for pattern, key in APP_NAME_PATTERNS:
+        if re.search(pattern, lowered):
+            return key
+    return None
+
+
+def _detect_search(text: str) -> tuple[str, str] | None:
+    lowered = text.lower()
+    engine = None
+    if re.search(r"(유튜브|youtube)", lowered):
+        engine = "youtube"
+    elif re.search(r"(네이버|naver)", lowered):
+        engine = "naver"
+    elif re.search(r"(구글|google)", lowered):
+        engine = "google"
+    has_verb = bool(re.search(r"(검색|찾아\s*봐|찾아\s*줘|틀어\s*줘)", text))
+    if not has_verb or (engine is None and not re.search(r"검색", text)):
+        return None
+    query = re.sub(r"(유튜브|youtube|네이버|naver|구글|google)\s*(에서|으로|로)?", " ", text, flags=re.I)
+    query = re.sub(r"(검색\s*(좀)?\s*(해\s*줘|해\s*봐|해|하기)?|찾아\s*(봐|줘)|틀어\s*줘)", " ", query)
+    query = re.sub(r"(에\s*대해|좀|\s+을|\s+를)\s*$", " ", query.strip())
+    query = re.sub(r"\s+", " ", query).strip(" ,.?!")
+    if not query:
+        return None
+    return engine or "google", query
+
+
+def _detect_query(text: str, amount: int | None) -> dict[str, str] | None:
+    if amount is not None:
+        return None
+    if re.search(r"(기록해|적어|추가해|저장해|남겨|등록해|만들어)", text):
+        return None
+    if not re.search(r"(얼마|합계|총|보여|알려|조회|확인|목록|몇\s*건|뭐였|뭐\s*있|리스트)", text):
+        return None
+    if re.search(r"(지출|가계부|쓴\s*돈|소비|썼)", text):
+        target = "expenses"
+    elif re.search(r"(메모|노트|회의록)", text):
+        target = "notes"
+    elif re.search(r"(기록|히스토리|이력|대화|명령)", text):
+        target = "history"
+    else:
+        return None
+    if re.search(r"오늘", text):
+        period = "today"
+    elif re.search(r"(이번\s*주|금주|주간|일주일)", text):
+        period = "week"
+    elif re.search(r"(이번\s*달|이달|월간|한\s*달)", text):
+        period = "month"
+    else:
+        period = "all"
+    return {"target": target, "period": period}
+
+
+def _detect_timer(text: str) -> int | None:
+    explicit = bool(re.search(r"(타이머|알람)", text))
+    if not explicit:
+        if not re.search(r"(뒤에|후에|있다가|지나면)", text):
+            return None
+        # "30분 후에 회의 잡아줘" is still a calendar request, not a countdown.
+        if re.search(r"(일정|잡아|예약|캘린더|미팅|회의)", text):
+            return None
+    seconds = parse_korean_duration(text)
+    return seconds if seconds > 0 else None
+
+
+def _command_result(
+    text: str,
+    intent: str,
+    actions: list[dict[str, Any]],
+    reason: str,
+    reply_text: str,
+    urgency: str,
+) -> dict[str, Any]:
+    return {
+        "engine": "local-python",
+        "transcript": text,
+        "intent": intent,
+        "intentLabel": INTENT_LABELS[intent],
+        "urgency": urgency,
+        "urgencyLabel": URGENCY_LABELS[urgency],
+        "confidence": 0.92 if actions else 0.7,
+        "summary": " + ".join(f"[{a['plugin']}] {a['title']}" for a in actions) if actions else text[:48],
+        "reasoning": reason,
+        "reply_text": reply_text,
+        "actions": actions,
+        "timestamp": datetime.now().isoformat(),
+    }
+
+
+def judge_desktop_command(text: str, urgency: str = "normal") -> dict[str, Any] | None:
+    """Detect a single PC command (app / search / history query / timer), else None.
+
+    These are exclusive, imperative commands; anything else falls through to the
+    original schedule/memo/email/expense rules so multi_action behaviour is unchanged.
+    """
+    now_ms = int(time.time() * 1000)
+    amount = parse_korean_amount(text)
+
+    app = _detect_app(text)
+    if app:
+        label = APP_LABELS[app]
+        action = {
+            "id": f"act_app_{now_ms}",
+            "type": "app_launch",
+            "plugin": "Windows 앱 실행",
+            "title": f"{label} 실행",
+            "detail": "허용 목록에 있는 앱만 실행합니다",
+            "payload": {"app": app},
+        }
+        return _command_result(
+            text, "app_launch", [action],
+            f"앱 실행 요청('{label}')이 감지되어 허용 목록 기반 실행을 준비했습니다.",
+            f"{label}을(를) 실행할게요.", urgency,
+        )
+
+    search = _detect_search(text)
+    if search:
+        engine, query = search
+        from backend.desktop_actions import build_search_url
+
+        action = {
+            "id": f"act_search_{now_ms}",
+            "type": "web_search",
+            "plugin": f"{SEARCH_ENGINE_LABELS[engine]} 검색",
+            "title": f"{SEARCH_ENGINE_LABELS[engine]}에서 '{query}' 검색",
+            "detail": "브라우저 새 탭으로 검색 결과를 엽니다",
+            "payload": {"engine": engine, "query": query, "url": build_search_url(query, engine)},
+        }
+        return _command_result(
+            text, "web_search", [action],
+            f"{SEARCH_ENGINE_LABELS[engine]} 검색 요청이 감지되었습니다.",
+            f"{SEARCH_ENGINE_LABELS[engine]}에서 {query}을(를) 검색할게요.", urgency,
+        )
+
+    query_req = _detect_query(text, amount)
+    if query_req:
+        target_label = {"expenses": "지출", "notes": "메모", "history": "판단 기록"}[query_req["target"]]
+        period_label = {"today": "오늘", "week": "이번 주", "month": "이번 달", "all": "전체"}[query_req["period"]]
+        keyword = ""
+        if query_req["target"] == "notes":
+            km = re.search(r"([가-힣A-Za-z0-9]+)\s*(관련|에\s*대한|들어간)", text)
+            keyword = km.group(1) if km else ""
+        action = {
+            "id": f"act_query_{now_ms}",
+            "type": "query_history",
+            "plugin": "로컬 기록 조회",
+            "title": f"{period_label} {target_label} 조회",
+            "detail": "이 PC에 저장된 기록에서 찾아봅니다",
+            "payload": {**query_req, "keyword": keyword},
+        }
+        return _command_result(
+            text, "query_history", [action],
+            f"{period_label} {target_label} 조회 요청이 감지되었습니다.",
+            f"{period_label} {target_label}을(를) 찾아볼게요.", urgency,
+        )
+
+    seconds = _detect_timer(text)
+    if seconds is not None:
+        label_text = re.sub(_NUM + r"\s*(시간|분|초)(\s*반)?", " ", text)
+        label_text = re.sub(
+            r"(타이머|알람|뒤에|후에|있다가|지나면|맞춰\s*줘|맞춰|설정해\s*줘|설정|해\s*줘|켜\s*줘|울려\s*줘|알려\s*줘|에|좀)",
+            " ", label_text,
+        )
+        label = re.sub(r"\s+", " ", label_text).strip(" ,.?!") or "타이머"
+        if not MIN_TIMER_SECONDS <= seconds <= MAX_TIMER_SECONDS:
+            return _command_result(
+                text, "timer", [],
+                "타이머 요청이지만 시간이 1초~24시간 범위를 벗어났습니다.",
+                "타이머는 1초부터 24시간까지 설정할 수 있어요. 예: \"10분 타이머 맞춰줘\"", urgency,
+            )
+        pretty = format_duration_ko(seconds)
+        action = {
+            "id": f"act_timer_{now_ms}",
+            "type": "timer_set",
+            "plugin": "로컬 타이머",
+            "title": f"{pretty} 타이머" + (f" ({label})" if label != "타이머" else ""),
+            "detail": "시간이 되면 알림과 음성으로 알려드립니다",
+            "payload": {"seconds": seconds, "label": label},
+        }
+        return _command_result(
+            text, "timer", [action],
+            f"타이머 요청({pretty})이 감지되었습니다.",
+            f"{pretty} 타이머를 맞출게요.", urgency,
+        )
+
+    return None
 
 URGENCY_LABELS = {
     "high": "긴급",
@@ -108,6 +378,10 @@ def judge_locally(transcript: str, base_dt: datetime | None = None) -> dict[str,
         urgency = "medium"
     else:
         urgency = "normal"
+
+    command = judge_desktop_command(text, urgency)
+    if command is not None:
+        return command
 
     date_info = parse_korean_datetime(text, base_dt)
     amount = parse_korean_amount(text)
@@ -309,9 +583,14 @@ def _build_llm_prompt(transcript: str) -> str:
     return (
         "당신은 한국어 음성 비서의 내용 판단 엔진입니다.\n"
         "아래 발화를 분석해 순수 JSON 객체만 반환하세요.\n"
-        '필드: intent("schedule"|"memo"|"email"|"expense"|"multi_action"|"question"), '
+        '필드: intent("schedule"|"memo"|"email"|"expense"|"multi_action"|"question"'
+        '|"app_launch"|"web_search"|"timer"|"query_history"), '
         'urgency("high"|"medium"|"normal"), confidence(0~1), summary, reasoning, reply_text, '
-        'actions([{type:"calendar_create"|"doc_create"|"email_draft"|"sheet_append", plugin, title, detail, payload}]).\n'
+        'actions([{type:"calendar_create"|"doc_create"|"email_draft"|"sheet_append"'
+        '|"app_launch"|"web_search"|"timer_set"|"query_history", plugin, title, detail, payload}]).\n'
+        'payload 형식: app_launch {app: notepad|calc|explorer|chrome|edge|code|terminal}, '
+        'web_search {engine: google|youtube|naver, query}, timer_set {seconds, label}, '
+        'query_history {target: expenses|notes|history, period: today|week|month|all}.\n'
         f"현재 시각: {datetime.now().isoformat()}\n"
         f'사용자 발화: "{transcript}"'
     )
