@@ -320,6 +320,17 @@ class TestOfflineWakeListener(unittest.TestCase):
         listener.process_frame(_pcm([5] * 1280))  # same timestamp -> cooldown
         self.assertEqual(len(detections), 1)
 
+    def test_resume_drops_stale_queued_frames(self):
+        listener, detections = self._listener({"hey_jarvis": 0.9})
+        for _ in range(5):
+            listener._frames.put_nowait(_pcm([5] * 1280))  # captured before pause took effect
+        listener.pause()
+        listener.resume()
+        self.assertTrue(listener._frames.empty())
+        self.assertEqual(len(listener.ring), 0)
+        self.assertFalse(listener.is_paused)
+        self.assertEqual(detections, [])
+
     def test_silence_does_not_trigger(self):
         listener, detections = self._listener({"hey_jarvis": 0.1})
         for _ in range(30):

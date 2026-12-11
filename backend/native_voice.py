@@ -422,8 +422,20 @@ class OfflineWakeListener:
         self.ring.clear()
 
     def resume(self) -> None:
+        # Drop audio captured before/while paused (e.g. our own TTS) so it is never
+        # fed to the detector after resuming: both the pre-roll and queued frames.
+        self._drain_frames()
         self.ring.clear()
         self._paused.clear()
+
+    def _drain_frames(self) -> int:
+        dropped = 0
+        while True:
+            try:
+                self._frames.get_nowait()
+            except queue.Empty:
+                return dropped
+            dropped += 1
 
     def process_frame(self, frame: bytes) -> Any:
         """Run one PCM frame through the detector. Returns the match when it fired."""
