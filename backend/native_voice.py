@@ -1,21 +1,28 @@
 """Upgraded native microphone capture with adaptive noise-floor VAD,
 auto-gain normalization, silence trimming, device selection,
-free Korean STT (Google + optional Groq Whisper), and Windows SAPI5 TTS.
+free Korean STT (Google + optional Groq Whisper), and Korean TTS
+(edge-tts neural voices played via Windows MCI, falling back to SAPI5 offline).
 """
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
+import logging
 import math
+import os
 import platform
 import queue
+import re
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.request
 import wave
+from pathlib import Path
 from typing import Any, Callable
 
 
@@ -43,56 +50,222 @@ def list_input_devices() -> list[dict[str, Any]]:
         return []
 
 
-def speak_text_async(
+# ---------------------------------------------------------------------------
+# Text-to-speech: edge-tts Korean neural voices with an offline system fallback
+# ---------------------------------------------------------------------------
+
+# preset key -> edge-tts ShortName ("system" = Windows SAPI5 / macOS say, fully offline)
+TTS_VOICES: dict[str, str | None] = {
+    "sunhi": "ko-KR-SunHiNeural",
+    "injoon": "ko-KR-InJoonNeural",
+    "system": None,
+}
+TTS_VOICE_LABELS = {"sunhi": "선희", "injoon": "인준", "system": "시스템"}
+DEFAULT_TTS_VOICE = "sunhi"
+NEURAL_TTS_TIMEOUT_SECONDS = 6.0
+TTS_TEMP_PREFIX = "ys_ai_tts_"
+_STALE_TTS_SECONDS = 10 * 60
+_RATE_PATTERN = re.compile(r"^[+-]\d{1,3}%$")
+
+_logger = logging.getLogger("ys_ai.voice")
+_mci_lock = threading.Lock()  # one MCI playback at a time (aliases are process-global)
+
+
+def resolve_tts_voice(voice: Any) -> str:
+    """Preset key for ``voice``: a preset key or an edge-tts ShortName; anything else -> default."""
+    if isinstance(voice, str):
+        value = voice.strip()
+        if value.lower() in TTS_VOICES:
+            return value.lower()
+        for key, short_name in TTS_VOICES.items():
+            if short_name and value.lower() == short_name.lower():
+                return key
+    return DEFAULT_TTS_VOICE
+
+
+def _safe_rate(rate: Any) -> str:
+    return rate if isinstance(rate, str) and _RATE_PATTERN.match(rate) else "+0%"
+
+
+def cleanup_stale_tts_files(max_age_seconds: float = _STALE_TTS_SECONDS, now: float | None = None) -> int:
+    """Remove leftover TTS mp3 files (e.g. after a crash mid-playback). Returns the count."""
+    removed = 0
+    current = time.time() if now is None else now
+    try:
+        for path in Path(tempfile.gettempdir()).glob(f"{TTS_TEMP_PREFIX}*.mp3"):
+            try:
+                if current - path.stat().st_mtime >= max_age_seconds:
+                    path.unlink()
+                    removed += 1
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return removed
+
+
+def synthesize_neural_mp3(
     text: str,
+    voice_name: str,
+    rate: str = "+0%",
+    timeout: float = NEURAL_TTS_TIMEOUT_SECONDS,
+    *,
+    edge_module: Any = None,
+) -> str | None:
+    """Render ``text`` to a temp .mp3 with edge-tts. Returns its path, or None on any failure.
+
+    The file is removed here on failure; on success the caller owns (and deletes) it.
+    """
+    try:
+        edge_tts = edge_module
+        if edge_tts is None:
+            import edge_tts  # type: ignore  # optional dependency
+    except Exception:
+        return None
+
+    fd, path = tempfile.mkstemp(prefix=TTS_TEMP_PREFIX, suffix=".mp3")
+    os.close(fd)
+    try:
+        communicate = edge_tts.Communicate(text, voice_name, rate=_safe_rate(rate))
+        asyncio.run(asyncio.wait_for(communicate.save(path), timeout))
+        if os.path.getsize(path) > 0:
+            return path
+    except Exception as exc:  # offline, timeout, service change...
+        _logger.info("신경망 음성 합성 실패, 시스템 음성으로 전환: %s", exc)
+    _remove_quietly(path)
+    return None
+
+
+def _remove_quietly(path: str | None) -> None:
+    if not path:
+        return
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def play_mp3_blocking(path: str, *, platform_name: str | None = None, mci: Any = None) -> bool:
+    """Play an mp3 to completion without any console window. Returns False if it could not."""
+    system = platform_name or platform.system()
+    if system == "Windows":
+        try:
+            send = mci
+            if send is None:
+                import ctypes
+
+                send = ctypes.windll.winmm.mciSendStringW  # type: ignore[attr-defined]
+            alias = f"ys_tts_{threading.get_ident()}_{int(time.time() * 1000)}"
+            with _mci_lock:
+                if send(f'open "{path}" type mpegvideo alias {alias}', None, 0, None) != 0:
+                    return False
+                try:
+                    return send(f"play {alias} wait", None, 0, None) == 0
+                finally:
+                    send(f"close {alias}", None, 0, None)  # releases the file so it can be deleted
+        except Exception as exc:
+            _logger.info("MP3 재생 실패: %s", exc)
+            return False
+    if system == "Darwin":
+        try:
+            return subprocess.run(["afplay", path], check=False).returncode == 0
+        except Exception:
+            return False
+    return False
+
+
+def speak_with_system_voice(text: str, *, platform_name: str | None = None) -> None:
+    """Offline fallback: Windows SAPI5 via PowerShell (no window) or macOS ``say``."""
+    system = platform_name or platform.system()
+    if system == "Windows":
+        escaped = text.replace("'", "''")
+        ps_cmd = (
+            "Add-Type -AssemblyName System.Speech; "
+            "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+            "$s.Rate = 1; "
+            f"$s.Speak('{escaped}')"
+        )
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_cmd],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creationflags,
+        )
+    elif system == "Darwin":
+        subprocess.run(["say", text], check=False)
+
+
+def speak_text_blocking(
+    text: str,
+    voice: str = DEFAULT_TTS_VOICE,
+    rate: str = "+0%",
     on_start: Callable[[], None] | None = None,
     on_end: Callable[[], None] | None = None,
-) -> None:
-    """Speak Korean response asynchronously using native OS speech synthesis.
+    *,
+    synthesize: Callable[..., str | None] = synthesize_neural_mp3,
+    play: Callable[[str], bool] = play_mp3_blocking,
+    speak_system: Callable[[str], None] = speak_with_system_voice,
+) -> str:
+    """Speak ``text`` on the calling thread. Returns the engine used: neural, system or none.
 
-    ``on_start`` / ``on_end`` run on the worker thread right before and after playback
-    (used by the wake word echo guard). ``on_end`` always runs, even on failure.
+    ``on_start`` runs before synthesis (the echo guard covers the whole utterance) and
+    ``on_end`` always runs in ``finally``, whatever fails. The temp mp3 is always deleted.
     """
     cleaned = (text or "").strip()
     if not cleaned:
-        return
-
-    def _run() -> None:
-        system = platform.system()
-        if on_start is not None:
-            try:
-                on_start()
-            except Exception:
-                pass
+        return "none"
+    if on_start is not None:
         try:
-            if system == "Windows":
-                escaped = cleaned.replace("'", "''")
-                ps_cmd = (
-                    "Add-Type -AssemblyName System.Speech; "
-                    "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                    "$s.Rate = 1; "
-                    f"$s.Speak('{escaped}')"
-                )
-                creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                subprocess.run(
-                    ["powershell", "-NoProfile", "-Command", ps_cmd],
-                    check=False,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    creationflags=creationflags,
-                )
-            elif system == "Darwin":
-                subprocess.run(["say", cleaned], check=False)
+            on_start()
         except Exception:
             pass
-        finally:
-            if on_end is not None:
-                try:
-                    on_end()
-                except Exception:
-                    pass
+    used = "none"
+    path: str | None = None
+    try:
+        voice_name = TTS_VOICES[resolve_tts_voice(voice)]
+        if voice_name:
+            cleanup_stale_tts_files()
+            path = synthesize(cleaned, voice_name, rate)
+            if path and play(path):
+                used = "neural"
+        if used != "neural":
+            speak_system(cleaned)
+            used = "system"
+    except Exception as exc:
+        _logger.warning("음성 출력 실패: %s", exc)
+    finally:
+        _remove_quietly(path)
+        if on_end is not None:
+            try:
+                on_end()
+            except Exception:
+                pass
+    return used
 
-    threading.Thread(target=_run, daemon=True).start()
+
+def speak_text_async(
+    text: str,
+    voice: str = DEFAULT_TTS_VOICE,
+    rate: str = "+0%",
+    on_start: Callable[[], None] | None = None,
+    on_end: Callable[[], None] | None = None,
+) -> threading.Thread | None:
+    """Speak Korean text on a daemon thread (neural voice, falling back to the system voice).
+
+    ``on_start`` / ``on_end`` run on the worker thread (wake word echo guard); ``on_end``
+    always runs, even on failure. Returns the worker thread, or None for empty text.
+    """
+    if not (text or "").strip():
+        return None
+    worker = threading.Thread(
+        target=speak_text_blocking,
+        args=(text, voice, rate, on_start, on_end),
+        daemon=True,
+    )
+    worker.start()
+    return worker
 
 
 def normalize_and_trim_pcm(

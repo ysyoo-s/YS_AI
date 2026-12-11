@@ -25,6 +25,7 @@ INTENT_LABELS = {
     "multi_action": "복합 작업",
     "question": "질문 · 확인",
     "app_launch": "앱 실행",
+    "web_open": "웹사이트 열기",
     "web_search": "웹 · 유튜브 검색",
     "timer": "타이머 · 알람",
     "query_history": "내 기록 조회",
@@ -54,6 +55,25 @@ APP_LABELS = {
     "terminal": "터미널",
 }
 SEARCH_ENGINE_LABELS = {"google": "Google", "youtube": "YouTube", "naver": "네이버"}
+
+# Spoken site names -> backend.desktop_actions.ALLOWED_SITES keys. Specific names first
+# ("구글 캘린더" before "구글"); "구글 크롬" stays an app launch, not the Google homepage.
+SITE_NAME_PATTERNS: tuple[tuple[str, str], ...] = (
+    (r"(구글\s*캘린더|google\s*calendar)", "calendar"),
+    (r"(지메일|g\s*메일|gmail|구글\s*메일)", "gmail"),
+    (r"(유튜브|youtube)", "youtube"),
+    (r"(네이버|naver)", "naver"),
+    (r"(깃허브|깃헙|github)", "github"),
+    (r"(노션|notion)", "notion"),
+    (r"(챗\s*gpt|챗\s*지피티|chat\s*gpt)", "chatgpt"),
+    (r"(구글(?!\s*크롬)|google(?!\s*chrome))", "google"),
+)
+SITE_OPEN_VERB = r"(열어|실행|켜|띄워|들어가|접속)"
+
+FALLBACK_REPLY = (
+    "죄송해요, 방금 말씀하신 내용을 정확히 이해하지 못했어요. "
+    "'유튜브 켜줘', '10분 타이머'처럼 말씀해 주시면 바로 도와드릴게요."
+)
 
 _NATIVE_NUMBERS = {
     "한": 1, "두": 2, "세": 3, "네": 4, "다섯": 5, "여섯": 6, "일곱": 7, "여덟": 8, "아홉": 9, "열": 10,
@@ -129,11 +149,23 @@ def _detect_search(text: str) -> tuple[str, str] | None:
         return None
     query = re.sub(r"(유튜브|youtube|네이버|naver|구글|google)\s*(에서|으로|로)?", " ", text, flags=re.I)
     query = re.sub(r"(검색\s*(좀)?\s*(해\s*줘|해\s*봐|해|하기)?|찾아\s*(봐|줘)|틀어\s*줘)", " ", query)
+    query = re.sub(r"^\s*(열어서|켜서|들어가서|접속해서)\s*", " ", query)  # "유튜브 열어서 X 검색해줘"
     query = re.sub(r"(에\s*대해|좀|\s+을|\s+를)\s*$", " ", query.strip())
     query = re.sub(r"\s+", " ", query).strip(" ,.?!")
     if not query:
         return None
     return engine or "google", query
+
+
+def _detect_site_open(text: str) -> str | None:
+    """"유튜브 켜줘" / "네이버 열어줘" -> allowlisted site key. Search requests are handled first."""
+    if not re.search(SITE_OPEN_VERB, text):
+        return None
+    lowered = text.lower()
+    for pattern, key in SITE_NAME_PATTERNS:
+        if re.search(pattern, lowered):
+            return key
+    return None
 
 
 def _detect_query(text: str, amount: int | None) -> dict[str, str] | None:
@@ -174,6 +206,14 @@ def _detect_timer(text: str) -> int | None:
     return seconds if seconds > 0 else None
 
 
+def _eul_reul(word: str) -> str:
+    """Korean object particle: 유튜브를 / 깃허브를 / 챗GPT를 (Latin tail -> 를)."""
+    last = word[-1:] if word else ""
+    if "가" <= last <= "힣":
+        return "을" if (ord(last) - 0xAC00) % 28 else "를"
+    return "를"
+
+
 def _command_result(
     text: str,
     intent: str,
@@ -207,6 +247,28 @@ def judge_desktop_command(text: str, urgency: str = "normal") -> dict[str, Any] 
     now_ms = int(time.time() * 1000)
     amount = parse_korean_amount(text)
 
+    # A spoken search query wins ("유튜브에서 로파이 틀어줘"); otherwise a bare site name plus
+    # an open verb ("유튜브 켜줘", "크롬으로 네이버 열어줘") opens the allowlisted homepage.
+    search = _detect_search(text)
+    site = None if search else _detect_site_open(text)
+    if site:
+        from backend.desktop_actions import ALLOWED_SITES
+
+        label, url = ALLOWED_SITES[site]
+        action = {
+            "id": f"act_site_{now_ms}",
+            "type": "web_open",
+            "plugin": "웹사이트 열기",
+            "title": f"{label} 열기",
+            "detail": "허용 목록에 있는 사이트만 브라우저로 엽니다",
+            "payload": {"site": site, "url": url},
+        }
+        return _command_result(
+            text, "web_open", [action],
+            f"웹사이트 열기 요청('{label}')이 감지되었습니다.",
+            f"네, {label}{_eul_reul(label)} 열어드릴게요.", urgency,
+        )
+
     app = _detect_app(text)
     if app:
         label = APP_LABELS[app]
@@ -221,10 +283,9 @@ def judge_desktop_command(text: str, urgency: str = "normal") -> dict[str, Any] 
         return _command_result(
             text, "app_launch", [action],
             f"앱 실행 요청('{label}')이 감지되어 허용 목록 기반 실행을 준비했습니다.",
-            f"{label}을(를) 실행할게요.", urgency,
+            f"네, {label}{_eul_reul(label)} 실행할게요.", urgency,
         )
 
-    search = _detect_search(text)
     if search:
         engine, query = search
         from backend.desktop_actions import build_search_url
@@ -240,7 +301,7 @@ def judge_desktop_command(text: str, urgency: str = "normal") -> dict[str, Any] 
         return _command_result(
             text, "web_search", [action],
             f"{SEARCH_ENGINE_LABELS[engine]} 검색 요청이 감지되었습니다.",
-            f"{SEARCH_ENGINE_LABELS[engine]}에서 {query}을(를) 검색할게요.", urgency,
+            f"네, {SEARCH_ENGINE_LABELS[engine]}에서 {query}{_eul_reul(query)} 검색해 드릴게요.", urgency,
         )
 
     query_req = _detect_query(text, amount)
@@ -262,7 +323,7 @@ def judge_desktop_command(text: str, urgency: str = "normal") -> dict[str, Any] 
         return _command_result(
             text, "query_history", [action],
             f"{period_label} {target_label} 조회 요청이 감지되었습니다.",
-            f"{period_label} {target_label}을(를) 찾아볼게요.", urgency,
+            f"{period_label} {target_label}{_eul_reul(target_label)} 찾아볼게요.", urgency,
         )
 
     seconds = _detect_timer(text)
@@ -291,7 +352,7 @@ def judge_desktop_command(text: str, urgency: str = "normal") -> dict[str, Any] 
         return _command_result(
             text, "timer", [action],
             f"타이머 요청({pretty})이 감지되었습니다.",
-            f"{pretty} 타이머를 맞출게요.", urgency,
+            f"네, {pretty} 타이머를 맞출게요.", urgency,
         )
 
     return None
@@ -644,9 +705,9 @@ def judge_locally(
         else f'일반 발화 분석: "{text[:48]}"'
     )
     reply_text = (
-        f"{', '.join(a['title'] for a in actions)} 작업을 준비했습니다. 아래 카드에서 확인 후 실행해 주세요."
+        f"{', '.join(a['title'] for a in actions)} 작업을 준비했어요. 아래 카드에서 확인하고 실행해 주세요."
         if actions
-        else "말씀하신 내용을 확인했습니다. 일정 등록, 메모 정리, 메일 초안, 지출 기록이 필요하면 편하게 말씀해 주세요."
+        else FALLBACK_REPLY
     )
 
     return {
@@ -745,11 +806,12 @@ def _build_llm_prompt(transcript: str, context: list[dict[str, Any]] | None = No
         + format_context_block(context)
         + "아래 발화를 분석해 순수 JSON 객체만 반환하세요.\n"
         '필드: intent("schedule"|"memo"|"email"|"expense"|"multi_action"|"question"'
-        '|"app_launch"|"web_search"|"timer"|"query_history"), '
+        '|"app_launch"|"web_open"|"web_search"|"timer"|"query_history"), '
         'urgency("high"|"medium"|"normal"), confidence(0~1), summary, reasoning, reply_text, '
         'actions([{type:"calendar_create"|"doc_create"|"email_draft"|"sheet_append"'
-        '|"app_launch"|"web_search"|"timer_set"|"query_history", plugin, title, detail, payload}]).\n'
+        '|"app_launch"|"web_open"|"web_search"|"timer_set"|"query_history", plugin, title, detail, payload}]).\n'
         'payload 형식: app_launch {app: notepad|calc|explorer|chrome|edge|code|terminal}, '
+        'web_open {site: youtube|naver|google|gmail|calendar|github|notion|chatgpt} (검색어가 없을 때만), '
         'web_search {engine: google|youtube|naver, query}, timer_set {seconds, label}, '
         'query_history {target: expenses|notes|history, period: today|week|month|all}.\n'
         f"현재 시각: {datetime.now().isoformat()}\n"

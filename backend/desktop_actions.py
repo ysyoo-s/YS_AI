@@ -63,6 +63,18 @@ SEARCH_URL_TEMPLATES = {
     "naver": "https://search.naver.com/search.naver?query={q}",
 }
 
+# key -> (label, url). Only these exact sites can be opened by "유튜브 켜줘" style commands.
+ALLOWED_SITES: dict[str, tuple[str, str]] = {
+    "youtube": ("유튜브", "https://www.youtube.com"),
+    "naver": ("네이버", "https://www.naver.com"),
+    "google": ("구글", "https://www.google.com"),
+    "gmail": ("지메일", "https://mail.google.com"),
+    "calendar": ("구글 캘린더", "https://calendar.google.com"),
+    "github": ("깃허브", "https://github.com"),
+    "notion": ("노션", "https://www.notion.so"),
+    "chatgpt": ("챗GPT", "https://chatgpt.com"),
+}
+
 PERIOD_LABELS = {"today": "오늘", "week": "이번 주", "month": "이번 달", "all": "전체"}
 
 
@@ -133,6 +145,46 @@ def build_search_url(query: str, engine: str = "google") -> str:
     if not cleaned:
         raise ValueError("검색어가 비어 있습니다.")
     return template.format(q=urllib.parse.quote_plus(cleaned))
+
+
+# ---------------------------------------------------------------------------
+# Allowlisted websites
+# ---------------------------------------------------------------------------
+
+
+def normalize_site_key(site: Any) -> str | None:
+    """Return the ALLOWED_SITES key for a key or an exact allowlisted URL, else None.
+
+    No prefix/substring matching: "https://www.youtube.com.evil.com" or
+    "https://evil.com/?u=https://www.youtube.com" are rejected.
+    """
+    if not isinstance(site, str):
+        return None
+    value = site.strip()
+    if value.lower() in ALLOWED_SITES:
+        return value.lower()
+    candidate = value.rstrip("/").lower()
+    for key, (_label, url) in ALLOWED_SITES.items():
+        if candidate == url.lower():
+            return key
+    return None
+
+
+def open_allowed_site(site: Any, open_url: Callable[[str], Any] | None = None) -> dict[str, Any]:
+    """Open an allowlisted site. Returns {"ok", "message", "url"?}; never raises.
+
+    ``open_url`` None means the caller (the web UI) opens the tab itself.
+    """
+    key = normalize_site_key(site)
+    if key is None:
+        return {"ok": False, "message": "허용되지 않은 사이트입니다."}
+    label, url = ALLOWED_SITES[key]
+    if open_url is not None:
+        try:
+            open_url(url)
+        except Exception as exc:  # noqa: BLE001 - report, don't crash the assistant
+            return {"ok": False, "message": f"{label}을(를) 열지 못했습니다: {exc}"}
+    return {"ok": True, "message": f"{label}을(를) 열었습니다.", "url": url, "site": key}
 
 
 # ---------------------------------------------------------------------------
@@ -304,7 +356,7 @@ def run_history_query(
 # Shared dispatcher (local_app.py /api/execute and jarvis_overlay.py)
 # ---------------------------------------------------------------------------
 
-DESKTOP_ACTION_TYPES = ("app_launch", "web_search", "timer_set", "query_history")
+DESKTOP_ACTION_TYPES = ("app_launch", "web_open", "web_search", "timer_set", "query_history")
 
 
 def execute_desktop_action(
@@ -329,6 +381,9 @@ def execute_desktop_action(
     if action_type == "app_launch":
         ok, message = launcher(payload.get("app"))
         return {"ok": ok, "message": message, "app": payload.get("app") if ok else None}
+
+    if action_type == "web_open":
+        return open_allowed_site(payload.get("site") or payload.get("url"), open_url)
 
     if action_type == "web_search":
         try:
