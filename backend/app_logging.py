@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -70,9 +71,11 @@ def setup_app_logger(
     logger.setLevel(logging.INFO)
     logger.propagate = False
 
-    target = str(path.resolve())
+    # FileHandler stores os.path.abspath(filename); compare the same way. Path.resolve() would
+    # expand 8.3 short names / symlinks (e.g. RUNNER~1 on Windows CI) and never match.
+    target = os.path.normcase(os.path.abspath(path))
     for handler in logger.handlers:
-        if isinstance(handler, RotatingFileHandler) and getattr(handler, "baseFilename", "") == target:
+        if isinstance(handler, RotatingFileHandler) and os.path.normcase(handler.baseFilename) == target:
             return logger
 
     try:
