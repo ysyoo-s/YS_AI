@@ -29,6 +29,8 @@ hiddenimports = [
     "backend.desktop_actions",
     "backend.startup",
     "backend.app_logging",
+    "backend.hud_config",
+    "psutil",
     "speech_recognition",
     "numpy",
     *sd_hidden,

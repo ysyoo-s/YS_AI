@@ -19,6 +19,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from backend.hud_config import get_system_stats, load_hud_config, validate_hud_config
 from backend.judgment_engine import is_ollama_available, judge_utterance
 from backend.storage import LocalStorage
 from backend.app_logging import get_logger, setup_app_logger
@@ -218,6 +219,14 @@ def make_handler(
                 self._send_json(HTTPStatus.OK, wake_service.snapshot())
                 return
 
+            if parsed.path == "/api/hud/config":
+                self._send_json(HTTPStatus.OK, load_hud_config(storage.get_hud_profile()))
+                return
+
+            if parsed.path == "/api/system/stats":
+                self._send_json(HTTPStatus.OK, get_system_stats())
+                return
+
             if parsed.path == "/api/timers":
                 query = urllib.parse.parse_qs(parsed.query)
                 try:
@@ -242,6 +251,16 @@ def make_handler(
 
             if parsed.path.startswith("/api/wake-word/"):
                 self._handle_wake_word_post(parsed.path)
+                return
+
+            if parsed.path == "/api/hud/config":
+                try:
+                    config = validate_hud_config(self._read_json_body())
+                except (ValueError, UnicodeDecodeError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                storage.save_hud_profile(config)
+                self._send_json(HTTPStatus.OK, config)
                 return
 
             if parsed.path == "/api/judge":
