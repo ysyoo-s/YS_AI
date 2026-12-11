@@ -23,7 +23,9 @@ from typing import Any, Callable
 
 from PySide6.QtCore import (
     QAbstractNativeEventFilter,
+    QBuffer,
     QEasingCurve,
+    QIODevice,
     QObject,
     QPoint,
     QPointF,
@@ -96,7 +98,7 @@ from backend.hud_config import (
     theme_css,
     validate_hud_config,
 )
-from backend.judgment_engine import judge_utterance
+from backend.judgment_engine import describe_screen, judge_utterance, locate_on_screen
 from backend.native_voice import (
     DEFAULT_TTS_VOICE,
     TTS_VOICE_LABELS,
@@ -160,6 +162,9 @@ SPECTRUM_BANDS = 20
 DRAWER_FADE_MS = 220
 # Browser-only / read-only commands that run as soon as they are judged (no button click).
 SAFE_AUTO_ACTION_TYPES = ("web_open", "web_search", "query_history")
+# Screen vision: describe is read-only and runs at once; a click always asks first.
+VISION_ACTION_TYPES = ("vision_describe", "vision_click")
+VISION_MAX_WIDTH = 1600  # downscale before upload; Gemini's 0..1000 coordinates don't depend on size
 TTS_VOICE_CHOICES = (
     ("sunhi", "선희 — 자연스럽고 또렷한 여성 음성 (기본)"),
     ("injoon", "인준 — 차분하고 신뢰감 있는 남성 음성"),
@@ -335,6 +340,7 @@ class WorkerSignals(QObject):
     offline_wake = Signal(object, bytes)  # (WakeWordMatch, preroll_pcm) from OfflineWakeListener
     offline_error = Signal(str)
     timer_fired = Signal(dict)  # TimerManager callback (runs on a timer thread)
+    vision_ready = Signal(dict)  # screen describe / locate result from the Gemini worker
 
 
 # ---------------------------------------------------------------------------
@@ -1436,6 +1442,7 @@ class JarvisOverlayApp(QWidget):
         self.signals.offline_wake.connect(self._on_offline_wake)
         self.signals.offline_error.connect(self._on_offline_error)
         self.signals.timer_fired.connect(self._on_timer_fired)
+        self.signals.vision_ready.connect(self._on_vision_ready)
         for window in (self, self.drawer):  # Esc cuts the current reply short
             QShortcut(QKeySequence(Qt.Key_Escape), window, activated=self._interrupt_speech)
 
@@ -1736,6 +1743,72 @@ class JarvisOverlayApp(QWidget):
             self.drawer.set_status(f"'{text}' — 잘 못 알아들었어요. '네' 또는 '취소'라고 말씀해 주세요.")
         # unclear answers re-listen from _on_recording_done until the 8s window closes
 
+    def _grab_screen_jpeg(self) -> bytes | None:
+        """The primary monitor as JPEG bytes (Qt only, no extra package)."""
+        screen = QGuiApplication.primaryScreen()
+        pix = screen.grabWindow(0) if screen is not None else None
+        if pix is None or pix.isNull():
+            return None
+        if pix.width() > VISION_MAX_WIDTH:
+            pix = pix.scaledToWidth(VISION_MAX_WIDTH, Qt.SmoothTransformation)
+        buf = QBuffer()
+        buf.open(QIODevice.WriteOnly)
+        pix.save(buf, "JPG", 80)
+        return bytes(buf.data())
+
+    def _start_vision(self, action: dict[str, Any]) -> dict[str, Any]:
+        """Grab the screen now, ask Gemini on a worker thread, answer in _on_vision_ready."""
+        payload = action.get("payload") or {}
+        api_key = (self.config.get("geminiApiKey") or "").strip()
+        image = self._grab_screen_jpeg() if api_key else None
+        if image is None:
+            message = (
+                "화면 인식은 설정에서 Gemini API 키를 넣어야 쓸 수 있어요."
+                if not api_key else "화면을 캡처하지 못했어요."
+            )
+            self.signals.vision_ready.emit({"kind": "error", "text": message})
+            return {"ok": False, "message": message}
+        kind = "click" if action.get("type") == "vision_click" else "describe"
+        self.mode = "analyzing"
+        self.drawer.set_status("화면을 보는 중…")
+
+        def _worker() -> None:
+            try:
+                if kind == "describe":
+                    out = {"kind": kind, "text": describe_screen(image, api_key, payload.get("question", ""))}
+                else:
+                    target = payload.get("target", "")
+                    out = {"kind": kind, "target": target, **locate_on_screen(image, api_key, target)}
+            except Exception as exc:
+                logger.warning("화면 인식 실패: %s", exc)
+                out = {"kind": "error", "text": f"화면 인식에 실패했어요: {exc}"}
+            self.signals.vision_ready.emit(out)
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return {"ok": True, "message": "화면을 보는 중…"}
+
+    def _on_vision_ready(self, out: dict[str, Any]) -> None:
+        self.mode = "standby"
+        if out.get("kind") == "click":
+            if not out.get("found"):
+                message = f"화면에서 '{out.get('target')}'을 찾지 못했어요."
+            else:
+                label = out.get("label") or out.get("target") or "그곳"
+                action = {
+                    "id": f"act_vision_click_{int(time.time() * 1000)}",
+                    "type": "pc_control",
+                    "plugin": "화면 클릭",
+                    "title": f"화면의 '{label}' 클릭",
+                    "payload": {"command": "vision_click", "x": out["x"], "y": out["y"], "target": label},
+                }
+                self._ask_confirmation(action, f"화면의 '{label}'을 클릭할까요? 네 또는 취소라고 말씀해 주세요.")
+                return
+        else:
+            message = out.get("text") or "화면에서 설명할 내용을 찾지 못했어요."
+        self.drawer.set_status(message)
+        if not self._speak(message):
+            self._schedule_wake_listen()
+
     def _interrupt_speech(self) -> bool:
         """Orb click / Esc / listen hotkey while a reply plays: stop it. True if speech was cut."""
         if not self._speaking:
@@ -1926,6 +1999,8 @@ class JarvisOverlayApp(QWidget):
         """Run one action. ``speak=False`` lets the caller decide what to read out."""
         action_type = action.get("type")
         payload = action.get("payload") or {}
+        if action_type in VISION_ACTION_TYPES:
+            return self._start_vision(action)
         if action_type == "pc_control":
             # Confirm-tier commands reach here only after a spoken "예" or a click on the card.
             result = run_pc_command(payload.get("command", ""), payload)
@@ -2032,6 +2107,16 @@ class JarvisOverlayApp(QWidget):
         self.mode = "standby"
         self._note_wake_success()
         self.wake_sm.finish_processing(has_tts=False)
+
+        vision = next(
+            (a for a in result.get("actions") or [] if isinstance(a, dict) and a.get("type") in VISION_ACTION_TYPES),
+            None,
+        )
+        if vision is not None:  # the answer is spoken from _on_vision_ready
+            self.drawer.show_judgment(result, {str(vision.get("id") or id(vision))})
+            self._dock_drawer()
+            self.execute_action(vision, speak=False)
+            return
 
         # Safe commands (site open / web search / history query) run right away.
         auto_actions = auto_executable_actions(result, bool(self.config.get("autoExecuteSafeCommands", True)))

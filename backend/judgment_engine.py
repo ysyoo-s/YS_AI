@@ -8,6 +8,7 @@ Supports:
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import time
@@ -30,6 +31,7 @@ INTENT_LABELS = {
     "timer": "타이머 · 알람",
     "query_history": "내 기록 조회",
     "pc_control": "PC 제어",
+    "screen_vision": "화면 인식",
 }
 
 MIN_TIMER_SECONDS = 1
@@ -286,6 +288,117 @@ def judge_pc_command(text: str, urgency: str = "normal") -> dict[str, Any] | Non
     return _command_result(
         text, "pc_control", [action], f"PC 제어 요청('{label}')이 감지되었습니다.", reply, urgency
     )
+
+
+# ---------------------------------------------------------------------------
+# Screen vision (plan PR 2): "지금 화면 뭐야?" / "설정 버튼 눌러줘"
+# The parser only decides *that* the screen is needed; the overlay grabs the screen and
+# asks Gemini at execution time. Clicking always waits for a spoken "예".
+# ---------------------------------------------------------------------------
+
+VISION_CLICK_VERB = r"(클릭|눌러|누르|선택해\s*줘)"
+VISION_DESCRIBE_SUBJECT = r"((?<!바탕)(?<!바탕\s)화면|스크린|에러|오류)"
+VISION_DESCRIBE_VERB = r"(뭐|무슨|어떤|설명|읽어|요약|알려|해석)"
+VISION_MODEL = "gemini-2.5-flash"
+VISION_TIMEOUT_SECONDS = 30
+
+
+def _detect_vision(text: str) -> tuple[str, str] | None:
+    """("click", target) / ("describe", question) / None."""
+    if re.search(VISION_CLICK_VERB, text):
+        target = re.sub(r"^\s*(이\s*)?(화면\s*(에서|의|에)|저기\s*(에서|에|의)?|여기\s*(에서|에|의)?)\s*", "", text)
+        target = re.sub(r"\s*(을|를)?\s*(좀\s*)?" + VISION_CLICK_VERB + r".*$", "", target)
+        target = target.strip(" ,.?!'\"")
+        return ("click", target) if target else None
+    if re.search(VISION_DESCRIBE_SUBJECT, text) and re.search(VISION_DESCRIBE_VERB, text):
+        return "describe", text.strip()
+    return None
+
+
+def judge_vision_command(text: str, urgency: str = "normal") -> dict[str, Any] | None:
+    found = _detect_vision(text)
+    if not found:
+        return None
+    kind, value = found
+    now_ms = int(time.time() * 1000)
+    if kind == "click":
+        action = {
+            "id": f"act_vision_{now_ms}",
+            "type": "vision_click",
+            "plugin": "화면 클릭",
+            "title": f"화면에서 '{value}' 클릭",
+            "detail": "화면에서 위치를 찾은 뒤 음성 승인을 받고 클릭합니다",
+            "payload": {"target": value},
+        }
+        reply = f"화면에서 {value}{_eul_reul(value)} 찾아볼게요."
+    else:
+        action = {
+            "id": f"act_vision_{now_ms}",
+            "type": "vision_describe",
+            "plugin": "화면 설명",
+            "title": "지금 화면 설명",
+            "detail": "현재 화면을 캡처해 읽기 전용으로 설명합니다",
+            "payload": {"question": value},
+        }
+        reply = "화면을 확인해 볼게요."
+    return _command_result(text, "screen_vision", [action], "화면 인식 요청이 감지되었습니다.", reply, urgency)
+
+
+def _gemini_vision(image: bytes, mime: str, prompt: str, api_key: str, *, json_mode: bool, urlopen: Any) -> str:
+    if not (api_key or "").strip():
+        raise ValueError("화면 인식은 설정에서 Gemini API 키를 넣어야 쓸 수 있어요.")
+    config: dict[str, Any] = {"temperature": 0.1}
+    if json_mode:
+        config["responseMimeType"] = "application/json"
+    body = json.dumps(
+        {
+            "contents": [{"parts": [
+                {"inline_data": {"mime_type": mime, "data": base64.b64encode(image).decode("ascii")}},
+                {"text": prompt},
+            ]}],
+            "generationConfig": config,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{VISION_MODEL}:generateContent",
+        data=body,
+        headers={"Content-Type": "application/json", "x-goog-api-key": api_key.strip()},
+        method="POST",
+    )
+    with urlopen(req, timeout=VISION_TIMEOUT_SECONDS) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    return data["candidates"][0]["content"]["parts"][0]["text"]
+
+
+def describe_screen(image: bytes, api_key: str, question: str = "", *, mime: str = "image/jpeg", urlopen: Any = None) -> str:
+    """Read-only: a short spoken Korean answer about the screenshot."""
+    prompt = (
+        "이 이미지는 사용자의 현재 PC 화면이다. 한국어로 3문장 이내, 소리 내어 읽기 좋게 답하라. "
+        "에러가 보이면 원인과 해결 방법을 짧게 설명하라. 비밀번호·카드번호 같은 민감한 값은 읽지 마라.\n"
+        f"사용자 질문: {question or '지금 화면이 뭐야?'}"
+    )
+    text = _gemini_vision(image, mime, prompt, api_key, json_mode=False, urlopen=urlopen or urllib.request.urlopen)
+    return text.strip()
+
+
+def locate_on_screen(image: bytes, api_key: str, target: str, *, mime: str = "image/jpeg", urlopen: Any = None) -> dict[str, Any]:
+    """Find ``target`` on the screenshot: {"found", "x", "y" (0..1000, x = left->right), "label"}."""
+    prompt = (
+        "이 이미지는 사용자의 PC 화면이다. 사용자가 클릭하려는 대상을 찾아라.\n"
+        f"대상: {target}\n"
+        '순수 JSON만 반환: {"found": true|false, "x": 0~1000, "y": 0~1000, "label": "화면에 보이는 이름"}. '
+        "x는 왼쪽 0 → 오른쪽 1000, y는 위 0 → 아래 1000으로 정규화한 대상의 중심점이다. "
+        "확실하지 않으면 found를 false로 하라."
+    )
+    raw = _gemini_vision(image, mime, prompt, api_key, json_mode=True, urlopen=urlopen or urllib.request.urlopen)
+    try:
+        parsed = json.loads(raw)
+        x, y = float(parsed.get("x")), float(parsed.get("y"))
+    except (TypeError, ValueError, AttributeError):
+        return {"found": False, "label": target}
+    if not parsed.get("found") or not (0 <= x <= 1000 and 0 <= y <= 1000):
+        return {"found": False, "label": target}
+    return {"found": True, "x": x, "y": y, "label": str(parsed.get("label") or target)[:40]}
 
 
 def _eul_reul(word: str) -> str:
@@ -832,8 +945,8 @@ def _normalize_llm_result(parsed: dict[str, Any], transcript: str, engine_name: 
             "payload": a.get("payload", {}),
         }
         for idx, a in enumerate(raw_actions)
-        # PC control only ever comes from the deterministic Korean parser, never from an LLM.
-        if isinstance(a, dict) and a.get("type") != "pc_control"
+        # PC control / screen actions only come from the deterministic Korean parser, never an LLM.
+        if isinstance(a, dict) and a.get("type") not in ("pc_control", "vision_click", "vision_describe")
     ]
     return {
         "engine": engine_name,
@@ -976,7 +1089,9 @@ def judge_utterance(
     if not cleaned:
         raise ValueError("분석할 발화 내용이 비어 있습니다.")
 
-    pc_command = judge_pc_command(cleaned)  # deterministic on every engine, never LLM-generated
+    # Deterministic on every engine, never LLM-generated. "클릭/눌러" wins over PC phrases
+    # so "다음 버튼 눌러줘" is a screen click, not "next track".
+    pc_command = judge_vision_command(cleaned) or judge_pc_command(cleaned)
     if pc_command is not None:
         return pc_command
 
