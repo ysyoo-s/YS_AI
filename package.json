@@ -1,0 +1,11 @@
+{
+  "name": "voice-ai-assistant",
+  "version": "0.1.0",
+  "description": "말하는 음성을 듣고 의도와 내용을 판단해 무료 플러그인 액션을 제안·실행하는 AI 음성 비서",
+  "type": "module",
+  "scripts": {
+    "dev": "python3 -m http.server 4173",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "license": "MIT"
+}

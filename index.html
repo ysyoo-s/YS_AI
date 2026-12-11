@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>음성 내용 판단 AI 비서 — Voice AI Assistant</title>
+  <meta
+    name="description"
+    content="말하는 음성을 실시간으로 듣고 의도·요약·긴급도를 판단해 무료 플러그인 액션을 제안하는 AI 음성 비서"
+  />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+KR:wght@400;500;600;700&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="./styles/main.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="app-header">
+      <div class="brand">
+        <h1>음성 내용 판단 AI 비서</h1>
+        <p>말하는 내용을 실시간으로 인식하고 의도와 실행 액션을 구조화해 제안합니다</p>
+      </div>
+      <div class="header-controls">
+        <span class="engine-indicator">
+          <span class="engine-dot" aria-hidden="true"></span>
+          <span id="engine-label">로컬 한국어 판단 엔진 (무료)</span>
+        </span>
+        <button type="button" id="tts-toggle-btn" class="btn" aria-pressed="true">
+          음성 답변: 켜짐
+        </button>
+        <button type="button" id="settings-btn" class="btn">
+          API 설정
+        </button>
+      </div>
+    </header>
+
+    <main>
+      <div class="workspace-grid">
+        <section class="panel" aria-label="음성 입력">
+          <h2 class="panel-title">음성 입력 및 받아쓰기</h2>
+
+          <div class="voice-stage">
+            <button
+              type="button"
+              id="mic-btn"
+              class="mic-button"
+              aria-label="음성 인식 시작 또는 중지"
+              aria-pressed="false"
+            >
+              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+                <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                <line x1="12" x2="12" y1="19" y2="22" />
+              </svg>
+            </button>
+            <p id="mic-status" class="mic-status">마이크를 눌러 말씀해 주세요</p>
+            <p id="mic-hint" class="mic-hint">한국어 실시간 인식 지원 · 발화가 끝나면 자동으로 내용을 판단합니다</p>
+            <canvas id="waveform-canvas" class="waveform-canvas" width="420" height="52"></canvas>
+          </div>
+
+          <div class="transcript-box">
+            <label for="transcript-input">인식된 발화 (직접 수정하거나 입력 가능 · Ctrl/Cmd + Enter)</label>
+            <textarea
+              id="transcript-input"
+              class="transcript-textarea"
+              placeholder="예: 내일 오후 3시에 팀 미팅 잡아주고 회의록 템플릿 만들어줘"
+            ></textarea>
+            <div class="transcript-input-row">
+              <button type="button" id="analyze-btn" class="btn btn-primary">내용 판단하기</button>
+            </div>
+          </div>
+
+          <div class="sample-section">
+            <p class="sample-label">빠른 테스트용 샘플 발화</p>
+            <div id="sample-list" class="sample-list"></div>
+          </div>
+        </section>
+
+        <section class="panel" aria-label="판단 결과 및 실행 액션">
+          <h2 class="panel-title">내용 판단 결과 &amp; 추천 액션</h2>
+          <div id="judgment-container"></div>
+        </section>
+      </div>
+
+      <section class="panel history-panel" aria-label="최근 판단 기록">
+        <div class="panel-title">
+          <span>최근 판단 기록</span>
+          <button type="button" id="clear-history-btn" class="btn btn-ghost">기록 비우기</button>
+        </div>
+        <div id="history-list" class="history-list"></div>
+      </section>
+    </main>
+  </div>
+
+  <div id="settings-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="settings-title">판단 엔진 설정 (무료)</h2>
+        <button type="button" id="close-modal-btn" class="btn btn-ghost" aria-label="닫기">닫기</button>
+      </div>
+      <div class="form-field">
+        <label for="gemini-key-input">Google Gemini API Key (선택 사항 · 무료 티어)</label>
+        <input
+          type="password"
+          id="gemini-key-input"
+          class="form-input"
+          placeholder="AIza... (비워두면 로컬 무료 엔진 사용)"
+          autocomplete="off"
+        />
+        <p class="form-help">
+          키는 브라우저 로컬 저장소에만 보관되며 외부 서버로 전송되지 않습니다. 비워두면 API 키 없이 로컬 한국어 판단 엔진으로 동작합니다.
+        </p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="save-settings-btn" class="btn btn-primary">저장</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script type="module" src="./src/app.js"></script>
+</body>
+</html>

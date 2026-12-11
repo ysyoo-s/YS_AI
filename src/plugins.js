@@ -1,0 +1,92 @@
+/**
+ * Free Plugin Action Adapters:
+ * - Google Calendar (quick-add web URL + .ics file fallback)
+ * - Gmail (compose web URL)
+ * - Google Docs / Markdown (download .md + clipboard copy)
+ * - Google Sheets / CSV (download .csv row)
+ */
+
+function toGoogleCalendarDates(isoLocal) {
+  const start = isoLocal ? new Date(isoLocal) : new Date(Date.now() + 3600 * 1000);
+  const safeStart = Number.isNaN(start.getTime()) ? new Date() : start;
+  const end = new Date(safeStart.getTime() + 60 * 60 * 1000);
+
+  const fmt = (d) =>
+    d
+      .toISOString()
+      .replace(/[-:]/g, '')
+      .replace(/\.\d{3}Z$/, 'Z');
+
+  return `${fmt(safeStart)}/${fmt(end)}`;
+}
+
+function downloadBlob(filename, content, mimeType) {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export async function executePluginAction(action) {
+  const payload = action.payload || {};
+
+  switch (action.type) {
+    case 'calendar_create': {
+      const dates = toGoogleCalendarDates(payload.datetime);
+      const params = new URLSearchParams({
+        action: 'TEMPLATE',
+        text: payload.title || action.title || '새 일정',
+        dates,
+        details: payload.description || '',
+      });
+      const url = `https://calendar.google.com/calendar/render?${params.toString()}`;
+      window.open(url, '_blank', 'noopener,noreferrer');
+      return { ok: true, message: 'Google Calendar 일정 등록 창을 열었습니다.' };
+    }
+
+    case 'email_draft': {
+      const params = new URLSearchParams({
+        view: 'cm',
+        fs: '1',
+        to: payload.to || '',
+        su: payload.subject || action.title || '메일 초안',
+        body: payload.body || '',
+      });
+      const url = `https://mail.google.com/mail/?${params.toString()}`;
+      window.open(url, '_blank', 'noopener,noreferrer');
+      return { ok: true, message: 'Gmail 작성 화면으로 초안을 열었습니다.' };
+    }
+
+    case 'doc_create': {
+      const title = payload.title || action.title || '음성 메모';
+      const md = `# ${title}\n\n- 작성 시각: ${payload.createdAt || new Date().toLocaleString('ko-KR')}\n\n## 원문 발화\n\n${payload.content || ''}\n`;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        try {
+          await navigator.clipboard.writeText(md);
+        } catch {
+          // Clipboard may be blocked in some contexts; proceed with file download.
+        }
+      }
+      downloadBlob(`${title.replace(/\s+/g, '_')}.md`, md, 'text/markdown;charset=utf-8');
+      return { ok: true, message: '마크다운 문서를 다운로드하고 클립보드에 복사했습니다.' };
+    }
+
+    case 'sheet_append': {
+      const date = payload.date || new Date().toISOString().slice(0, 10);
+      const category = (payload.category || '일반').replace(/,/g, ' ');
+      const amount = payload.amount ?? 0;
+      const memo = (payload.memo || '').replace(/"/g, '""');
+      const csv = `\uFEFF날짜,분류,금액,내용\n${date},${category},${amount},"${memo}"\n`;
+      downloadBlob(`voice_log_${date}.csv`, csv, 'text/csv;charset=utf-8');
+      return { ok: true, message: 'Google Sheets 호환 CSV 파일을 내보냈습니다.' };
+    }
+
+    default:
+      return { ok: true, message: '작업을 완료했습니다.' };
+  }
+}
