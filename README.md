@@ -25,7 +25,25 @@ python3 local_app.py
 # 네이티브 데스크톱 창으로 실행 (선택)
 pip install -r requirements-optional.txt
 python3 local_app.py --window
+
+# 간편 실행 스크립트
+# Windows: run_local.bat
+# macOS / Linux: ./run_local.sh
 ```
+
+## 데스크톱 오버레이 모드 (PySide6)
+`jarvis_overlay.py`를 실행하면 Windows 바탕화면 위에 투명 플로팅 오브와 글래스 HUD 드로어 형태로 음성 비서를 띄울 수 있습니다.
+```bash
+python jarvis_overlay.py
+```
+
+## 프로젝트 구조
+- `local_app.py` — 로컬 웹/네이티브 앱 엔트리포인트
+- `jarvis_overlay.py` — PySide6 기반 플로팅 데스크톱 오버레이 UI
+- `backend/` — 음성 인식 및 로컬 판단 백엔드 모듈
+- `src/`, `styles/`, `index.html` — 프론트엔드 UI
+- `tests/` — Node.js 및 Python 단위 테스트
+- `build_windows_exe.bat`, `voice_assistant.spec` — Windows `.exe` 빌드 설정
 
 ## 판단 엔진 옵션 (모두 무료)
 1. **로컬 한국어 판단 엔진 (기본 내장)**: 인터넷·API 키 없이 즉시 동작
