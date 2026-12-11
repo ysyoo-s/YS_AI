@@ -1,7 +1,7 @@
 /**
  * Dual-mode Intent & Content Judgment Engine:
  * 1) Free local Korean rule/entity parser (works immediately offline with zero API key)
- * 2) Optional Google Gemini API (free tier, gemini-2.5-flash) for deep LLM reasoning
+ * 2) Optional Google Gemini API (free tier, gemini-3.5-flash) for deep LLM reasoning
  */
 
 export const INTENT_LABELS = {
@@ -295,10 +295,10 @@ JSON 스키마:
 사용자 발화: "${trimmed}"`;
 
   try {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(geminiApiKey)}`;
+    const url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent';
     const response = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': geminiApiKey.trim() },
       body: JSON.stringify({
         contents: [{ parts: [{ text: prompt }] }],
         generationConfig: {

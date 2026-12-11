@@ -536,7 +536,7 @@ class SettingsDialog(QDialog):
         self.engine_combo = QComboBox()
         self.engine_combo.addItem("로컬 한국어 판단 엔진 (무료 · 즉시 동작)", "local")
         self.engine_combo.addItem("Ollama 로컬 LLM (무료 · 완전 오프라인)", "ollama")
-        self.engine_combo.addItem("Google Gemini 2.5 Flash (무료 티어 API)", "gemini")
+        self.engine_combo.addItem("Google Gemini 3.5 Flash (무료 티어 API)", "gemini")
         idx = self.engine_combo.findData(config.get("engine", "local"))
         if idx >= 0:
             self.engine_combo.setCurrentIndex(idx)
