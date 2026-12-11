@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sys
 import threading
 import time
@@ -61,6 +62,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from backend.app_logging import get_logger, log_file_path, setup_app_logger
 from backend.desktop_actions import (
     DESKTOP_ACTION_TYPES,
     TimerManager,
@@ -74,6 +76,7 @@ from backend.native_voice import (
     list_input_devices,
     speak_text_async,
 )
+from backend.startup import is_startup_enabled, set_startup_enabled
 from backend.storage import LocalStorage
 from backend.wake_word import (
     AssistantState,
@@ -89,6 +92,14 @@ from backend.wake_word import (
     wake_settings_from_legacy_config,
     wake_settings_to_config,
 )
+
+APP_VERSION = "1.0.0"
+logger = get_logger("ys_ai.overlay")
+
+
+def startup_supported() -> bool:
+    return sys.platform == "win32"
+
 
 WAKE_PROMPT_TEXT = "네, 말씀하세요..."
 WAKE_TIMEOUT_POLL_MS = 500
@@ -912,6 +923,7 @@ class JarvisOverlayApp(QWidget):
             app.installNativeEventFilter(self.hotkeys)
             app.aboutToQuit.connect(self.hotkeys.unregister_all)
         if failed:
+            logger.warning("글로벌 단축키 등록 실패(다른 프로그램이 사용 중): %s", ", ".join(failed))
             self.drawer.set_status(
                 f"단축키 {', '.join(failed)}는 다른 프로그램이 사용 중이라 등록하지 못했습니다."
             )
@@ -1025,6 +1037,7 @@ class JarvisOverlayApp(QWidget):
         self.recorder.start()
 
     def _on_offline_error(self, msg: str) -> None:
+        logger.error("오프라인 호출어 엔진 오류, 전사 방식으로 전환: %s", msg)
         # The offline engine is optional: fall back to transcript matching instead of dying.
         self._offline_disabled = True
         self._rebuild_wake_machine()
@@ -1168,12 +1181,19 @@ class JarvisOverlayApp(QWidget):
         a_cfg.triggered.connect(self.open_settings)
         self.a_wake_tray = QAction(self._wake_menu_text(), self)
         self.a_wake_tray.triggered.connect(self._toggle_wake_word)
+        self.a_startup_tray = QAction(self._startup_menu_text(), self)
+        self.a_startup_tray.setEnabled(startup_supported())
+        self.a_startup_tray.triggered.connect(self._toggle_startup)
+        a_logs = QAction("로그 폴더 열기", self)
+        a_logs.triggered.connect(self._open_log_folder)
         a_quit = QAction("종료", self)
         a_quit.triggered.connect(QApplication.instance().quit)
         menu.addAction(a_hud)
         menu.addAction(a_mic)
         menu.addAction(self.a_wake_tray)
+        menu.addAction(self.a_startup_tray)
         menu.addAction(a_cfg)
+        menu.addAction(a_logs)
         menu.addSeparator()
         menu.addAction(a_quit)
         self.tray.setContextMenu(menu)
@@ -1241,6 +1261,7 @@ class JarvisOverlayApp(QWidget):
                 self.storage.save_judgment(res)
                 self.signals.judgment_ready.emit(res)
             except Exception as exc:
+                logger.exception("판단 실행 오류")
                 self.signals.error_text.emit(str(exc))
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -1294,6 +1315,7 @@ class JarvisOverlayApp(QWidget):
                     open_url=webbrowser.open,
                 )
             except Exception as exc:
+                logger.exception("데스크톱 액션 실행 오류 (type=%s)", action_type)
                 result = {"ok": False, "message": f"실행 오류: {exc}"}
             message = result.get("message", "")
             self.drawer.set_status(message if result.get("ok") else f"실행 실패: {message}")
@@ -1328,6 +1350,7 @@ class JarvisOverlayApp(QWidget):
                 open_gmail_draft(payload, action.get("title", ""))
                 self.drawer.set_status("Gmail 초안 창을 열었습니다.")
         except Exception as exc:
+            logger.exception("액션 실행 오류 (type=%s)", action_type)
             self.drawer.set_status(f"실행 오류: {exc}")
 
     def open_settings(self) -> None:
@@ -1395,6 +1418,10 @@ class JarvisOverlayApp(QWidget):
             self.wake_sm.reset()
 
         hard = was_analyzing or msg.startswith(HARD_RECORDER_ERROR_PREFIXES)
+        if hard:
+            logger.error("오류(source=%s): %s", source, msg)
+        elif source != "wake":  # the silent standby loop's "no speech" is routine: don't spam
+            logger.info("인식 실패(source=%s): %s", source, msg)
         # "No speech" style errors from the silent background loop are expected: stay quiet.
         if not (self._wake_enabled() and source == "wake" and not hard):
             self.drawer.set_status(msg, is_listening=False)
@@ -1621,13 +1648,57 @@ class JarvisOverlayApp(QWidget):
         a_wake = menu.addAction(self._wake_menu_text())
         a_wake.triggered.connect(self._toggle_wake_word)
 
+        a_startup = menu.addAction(self._startup_menu_text())
+        a_startup.setEnabled(startup_supported())
+        a_startup.triggered.connect(self._toggle_startup)
+
         a_cfg = menu.addAction("설정 (마이크 / STT / 엔진)")
         a_cfg.triggered.connect(self.open_settings)
+
+        a_logs = menu.addAction("로그 폴더 열기")
+        a_logs.triggered.connect(self._open_log_folder)
 
         menu.addSeparator()
         a_quit = menu.addAction("종료")
         a_quit.triggered.connect(QApplication.instance().quit)
         menu.exec(global_pos)
+
+    # ------------------------------------------------------------------
+    # v1.0.0: Windows auto-start & log folder
+    # ------------------------------------------------------------------
+
+    def _startup_menu_text(self) -> str:
+        if not startup_supported():
+            return "Windows 시작 시 자동 실행 (Windows 전용)"
+        return "Windows 시작 시 자동 실행: 켜짐" if is_startup_enabled() else "Windows 시작 시 자동 실행: 꺼짐"
+
+    def _update_startup_tray_text(self) -> None:
+        action = getattr(self, "a_startup_tray", None)
+        if action is not None:
+            action.setText(self._startup_menu_text())
+
+    def _toggle_startup(self) -> None:
+        enable = not is_startup_enabled()
+        ok, message = set_startup_enabled(enable)
+        if ok:
+            logger.info("시작 프로그램 %s", "등록" if enable else "해제")
+        else:
+            logger.warning("시작 프로그램 변경 실패: %s", message)
+        self.drawer.set_status(message)
+        self._update_startup_tray_text()
+
+    def _open_log_folder(self) -> None:
+        folder = log_file_path(self.storage.data_dir).parent
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            if sys.platform == "win32":
+                os.startfile(str(folder))  # type: ignore[attr-defined]  # Windows only
+            else:
+                webbrowser.open(folder.as_uri())
+            self.drawer.set_status(f"로그 폴더를 열었습니다: {folder}")
+        except Exception as exc:
+            logger.warning("로그 폴더 열기 실패: %s", exc)
+            self.drawer.set_status(f"로그 폴더를 열 수 없습니다: {exc}")
 
     def _toggle_roam(self) -> None:
         self.config["freeRoam"] = not self.config.get("freeRoam", False)
@@ -1638,9 +1709,19 @@ class JarvisOverlayApp(QWidget):
         save_config(self.config, self.storage)
 
 
+def _log_uncaught(exc_type, exc, tb) -> None:
+    """Console-less .exe: unhandled exceptions would otherwise vanish."""
+    logger.critical("처리되지 않은 예외", exc_info=(exc_type, exc, tb))
+    sys.__excepthook__(exc_type, exc, tb)
+
+
 def main() -> None:
+    setup_app_logger(DATA_ROOT / "data")
+    sys.excepthook = _log_uncaught
+    logger.info("오버레이 v%s 시작", APP_VERSION)
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
+    app.aboutToQuit.connect(lambda: logger.info("오버레이 종료"))
     overlay = JarvisOverlayApp()
     overlay.show()
     overlay.toggle_drawer()

@@ -21,6 +21,7 @@ from typing import Any
 
 from backend.judgment_engine import is_ollama_available, judge_utterance
 from backend.storage import LocalStorage
+from backend.app_logging import get_logger, setup_app_logger
 from backend.desktop_actions import (
     DESKTOP_ACTION_TYPES,
     TimerManager,
@@ -37,6 +38,10 @@ from backend.wake_word import (
     normalize_wake_settings,
     resolve_wake_engine,
 )
+
+APP_VERSION = "1.0.0"
+logger = get_logger("ys_ai.local_app")
+
 
 def read_legacy_overlay_config(storage: LocalStorage) -> dict[str, Any]:
     """The overlay's data/config.json (if any), used only for the one-time migration."""
@@ -196,6 +201,7 @@ def make_handler(
                     HTTPStatus.OK,
                     {
                         "ok": True,
+                        "version": APP_VERSION,
                         "mode": "local-exe" if getattr(sys, "frozen", False) else "local-app",
                         "python": sys.version.split()[0],
                         "ollamaAvailable": is_ollama_available(),
@@ -256,10 +262,13 @@ def make_handler(
                 except ValueError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 except Exception as exc:
+                    # Only the error is logged: never the request body (it may carry API keys).
+                    logger.exception("/api/judge 처리 중 오류")
                     self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
                 return
 
             if parsed.path == "/api/execute":
+                body: Any = {}
                 try:
                     body = self._read_json_body()
                     action = body.get("action") or {}
@@ -330,6 +339,8 @@ def make_handler(
                         {"ok": True, "message": "작업을 처리했습니다."},
                     )
                 except Exception as exc:
+                    action_type = (body.get("action") or {}).get("type") if isinstance(body, dict) else None
+                    logger.exception("/api/execute 처리 중 오류 (type=%s)", action_type)
                     self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
                 return
 
@@ -411,9 +422,11 @@ def main() -> None:
     parser.add_argument("--window", action="store_true", help="Open inside a native desktop window (requires pywebview)")
     args = parser.parse_args()
 
+    setup_app_logger(DATA_ROOT_DIR / "data")
     server = create_server(args.host, args.port)
     actual_port = server.server_address[1]
     url = f"http://{args.host}:{actual_port}"
+    logger.info("로컬 앱 v%s 시작: %s", APP_VERSION, url)
 
     # Frozen Windows .exe defaults to native desktop window when pywebview is bundled, unless --browser is passed.
     prefer_window = args.window or (getattr(sys, "frozen", False) and not args.browser and not args.no_browser)
@@ -440,6 +453,7 @@ def main() -> None:
             server.server_close()
             return
         except Exception as exc:
+            logger.warning("네이티브 창 모드 실패, 브라우저로 전환: %s", exc)
             print(f"네이티브 창 모드를 열 수 없어 기본 브라우저로 실행합니다: {exc}")
 
     if not args.no_browser:
