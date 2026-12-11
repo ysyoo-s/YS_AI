@@ -1,0 +1,56 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-build.txt
+
+      - name: Run Python unit & integration tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Build VoiceAIAssistant.exe
+        run: python -m PyInstaller --clean --noconfirm voice_assistant.spec
+
+      - name: Verify executable exists
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "dist/VoiceAIAssistant.exe")) {
+            Write-Error "dist/VoiceAIAssistant.exe was not generated"
+            exit 1
+          }
+          Get-Item "dist/VoiceAIAssistant.exe" | Select-Object Name, Length
+
+      - name: Upload Windows EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VoiceAIAssistant-Windows-EXE
+          path: dist/VoiceAIAssistant.exe
+          retention-days: 30
+
+      - name: Publish GitHub Release (on version tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/VoiceAIAssistant.exe

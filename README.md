@@ -1,23 +1,28 @@
 # Voice AI Assistant (로컬 음성 인식 & 내용 판단 AI 비서)
 
-내 PC에서 바로 실행되는 **로컬 앱** 형태의 AI 음성 비서입니다. 별도 유료 API나 복잡한 설치 없이 **Python 3 표준 라이브러리만으로 즉시 실행**되며, 발화 판단 기록은 로컬 SQLite(`data/assistant.db`)에 저장되고 메모·지출·일정은 실제 로컬 파일(`data/notes/`, `data/logs/expenses.csv`, `data/calendar/`)로 저장됩니다.
+내 PC에서 바로 실행되는 **로컬 앱 / Windows `.exe`** 형태의 AI 음성 비서입니다. 별도 유료 API 없이 즉시 실행되며, 발화 판단 기록은 로컬 SQLite(`data/assistant.db`)에 저장되고 메모·지출·일정은 실행 파일 옆 `data/` 폴더(`data/notes/`, `data/logs/expenses.csv`, `data/calendar/`)에 영구 저장됩니다.
 
-## 로컬 앱 실행 방법
+## Windows `.exe`로 바로 실행하기
 
-### 1. 바로 실행 (추가 설치 불필요)
+### 방법 1: GitHub Actions에서 자동 빌드된 `.exe` 다운로드 (Python 설치 불필요)
+1. 이 저장소를 GitHub에 푸시하면 `.github/workflows/build-windows-exe.yml`가 `windows-latest` 환경에서 자동으로 `VoiceAIAssistant.exe`를 빌드합니다.
+2. GitHub 저장소의 **Actions → Build Windows EXE → Artifacts**에서 `VoiceAIAssistant-Windows-EXE`를 다운로드해 압축을 풀고 `VoiceAIAssistant.exe`를 더블클릭하면 바로 실행됩니다.
+3. `v1.0.0` 같은 태그를 푸시하면 **Releases** 탭에도 `VoiceAIAssistant.exe`가 자동 첨부됩니다.
+
+### 방법 2: Windows PC에서 직접 `.exe` 빌드
+Windows PC에서 `build_windows_exe.bat`을 더블클릭하거나 터미널에서 아래 명령을 실행하면 `dist\VoiceAIAssistant.exe`가 생성됩니다.
+```bat
+build_windows_exe.bat
+```
+
+> 참고: `VoiceAIAssistant.exe`는 기본적으로 네이티브 데스크톱 창(`pywebview`)으로 열리며, 브라우저로 열고 싶으면 `VoiceAIAssistant.exe --browser`로 실행할 수 있습니다.
+
+## 소스 코드로 바로 실행하기 (macOS / Linux / Windows)
 ```bash
-# macOS / Linux
-./run_local.sh
-# 또는
+# 추가 설치 없이 Python 3 표준 라이브러리만으로 실행
 python3 local_app.py
 
-# Windows
-run_local.bat
-```
-실행하면 로컬 백엔드(`http://127.0.0.1:4173`)가 시작되고 앱 화면이 자동으로 열립니다.
-
-### 2. 네이티브 데스크톱 창으로 실행 (선택)
-```bash
+# 네이티브 데스크톱 창으로 실행 (선택)
 pip install -r requirements-optional.txt
 python3 local_app.py --window
 ```
@@ -30,19 +35,4 @@ python3 local_app.py --window
 ## 테스트 실행
 ```bash
 npm test
-```
-
-## 프로젝트 구조
-```text
-voice-ai-assistant/
-├── local_app.py             # 로컬 앱 실행기 및 REST API 서버 (SQLite + 파일 저장)
-├── run_local.sh             # macOS/Linux 실행 스크립트
-├── run_local.bat            # Windows 실행 스크립트
-├── backend/
-│   ├── judgment_engine.py   # Python 판단 엔진 (로컬 규칙 + Ollama + Gemini)
-│   └── storage.py           # SQLite 기록 및 Markdown/CSV/.ics 로컬 파일 저장
-├── index.html               # 앱 UI
-├── styles/main.css          # 디자인 시스템
-├── src/                     # 프론트엔드 음성(STT/TTS), 판단, 플러그인 모듈
-└── tests/                   # JS + Python 자동화 테스트
 ```

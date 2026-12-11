@@ -1,14 +1,14 @@
 """Local desktop app launcher and API server for Voice AI Assistant.
 
-Run:
-    python3 local_app.py
-    python3 local_app.py --window   # Opens in a native desktop window if pywebview is installed
+Supports both source execution (`python3 local_app.py`) and PyInstaller
+frozen Windows `.exe` execution (`VoiceAIAssistant.exe`).
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import socket
 import sys
 import threading
 import urllib.parse
@@ -21,16 +21,39 @@ from typing import Any
 from backend.judgment_engine import is_ollama_available, judge_utterance
 from backend.storage import LocalStorage
 
-BASE_DIR = Path(__file__).resolve().parent
+
+def get_runtime_paths() -> tuple[Path, Path]:
+    """Return (asset_dir, data_root_dir) for both normal Python and PyInstaller .exe."""
+    if getattr(sys, "frozen", False):
+        asset_dir = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+        data_root_dir = Path(sys.executable).resolve().parent
+    else:
+        asset_dir = Path(__file__).resolve().parent
+        data_root_dir = asset_dir
+    return asset_dir, data_root_dir
 
 
-def make_handler(storage: LocalStorage):
+ASSET_DIR, DATA_ROOT_DIR = get_runtime_paths()
+
+
+def find_available_port(host: str, preferred_port: int) -> int:
+    """Return preferred_port if free, otherwise let OS pick an available ephemeral port."""
+    if preferred_port == 0:
+        return 0
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        try:
+            sock.bind((host, preferred_port))
+            return preferred_port
+        except OSError:
+            return 0
+
+
+def make_handler(storage: LocalStorage, asset_dir: Path = ASSET_DIR):
     class AssistantRequestHandler(SimpleHTTPRequestHandler):
         def __init__(self, *args: Any, **kwargs: Any):
-            super().__init__(*args, directory=str(BASE_DIR), **kwargs)
+            super().__init__(*args, directory=str(asset_dir), **kwargs)
 
         def log_message(self, format: str, *args: Any) -> None:
-            # Keep local console clean while still showing startup info.
             return
 
         def _send_json(self, status: int, payload: dict[str, Any]) -> None:
@@ -54,7 +77,7 @@ def make_handler(storage: LocalStorage):
                     HTTPStatus.OK,
                     {
                         "ok": True,
-                        "mode": "local-app",
+                        "mode": "local-exe" if getattr(sys, "frozen", False) else "local-app",
                         "python": sys.version.split()[0],
                         "ollamaAvailable": is_ollama_available(),
                         "dataDir": str(storage.data_dir),
@@ -165,10 +188,18 @@ def make_handler(storage: LocalStorage):
     return AssistantRequestHandler
 
 
-def create_server(host: str = "127.0.0.1", port: int = 4173, base_dir: Path = BASE_DIR) -> ThreadingHTTPServer:
-    storage = LocalStorage(base_dir)
-    handler_cls = make_handler(storage)
-    return ThreadingHTTPServer((host, port), handler_cls)
+def create_server(
+    host: str = "127.0.0.1",
+    port: int = 4173,
+    base_dir: Path | None = None,
+    asset_dir: Path | None = None,
+) -> ThreadingHTTPServer:
+    resolved_data_root = base_dir or DATA_ROOT_DIR
+    resolved_asset_dir = asset_dir or ASSET_DIR
+    storage = LocalStorage(resolved_data_root)
+    handler_cls = make_handler(storage, asset_dir=resolved_asset_dir)
+    bind_port = find_available_port(host, port)
+    return ThreadingHTTPServer((host, bind_port), handler_cls)
 
 
 def main() -> None:
@@ -176,27 +207,39 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=4173, help="Bind port (default: 4173)")
     parser.add_argument("--no-browser", action="store_true", help="Do not open browser automatically")
+    parser.add_argument("--browser", action="store_true", help="Force browser mode instead of native desktop window")
     parser.add_argument("--window", action="store_true", help="Open inside a native desktop window (requires pywebview)")
     args = parser.parse_args()
 
     server = create_server(args.host, args.port)
-    url = f"http://{args.host}:{args.port}"
-    print(f"Voice AI Assistant 로컬 앱 실행 중: {url}")
-    print(f"로컬 데이터 저장 경로: {BASE_DIR / 'data'}")
-    print("종료하려면 Ctrl+C를 누르세요.")
+    actual_port = server.server_address[1]
+    url = f"http://{args.host}:{actual_port}"
 
-    if args.window:
+    # Frozen Windows .exe defaults to native desktop window when pywebview is bundled, unless --browser is passed.
+    prefer_window = args.window or (getattr(sys, "frozen", False) and not args.browser and not args.no_browser)
+
+    print(f"Voice AI Assistant 로컬 앱 실행 중: {url}")
+    print(f"로컬 데이터 저장 경로: {DATA_ROOT_DIR / 'data'}")
+
+    if prefer_window:
         try:
             import webview  # type: ignore
 
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
-            webview.create_window("음성 내용 판단 AI 비서", url, width=1120, height=780)
+            webview.create_window(
+                "음성 내용 판단 AI 비서",
+                url,
+                width=1140,
+                height=800,
+                min_size=(840, 620),
+            )
             webview.start()
             server.shutdown()
+            server.server_close()
             return
-        except ImportError:
-            print("pywebview가 설치되어 있지 않아 기본 브라우저 모드로 실행합니다. (pip install pywebview)")
+        except Exception as exc:
+            print(f"네이티브 창 모드를 열 수 없어 기본 브라우저로 실행합니다: {exc}")
 
     if not args.no_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
