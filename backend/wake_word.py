@@ -337,3 +337,95 @@ class WakeWordStateMachine:
             "score": result.score,
             "state": self.state.value,
         }
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: persisted user settings <-> state machine helpers
+# (shared by local_app.py REST API and jarvis_overlay.py)
+# ---------------------------------------------------------------------------
+
+DEFAULT_WAKE_SETTINGS: Dict[str, Any] = {
+    "enabled": False,
+    "wakeWords": ["자비스", "헤이 자비스"],
+    "sensitivity": 0.75,
+    "prefixOnly": True,
+}
+
+
+def default_wake_settings() -> Dict[str, Any]:
+    """Return a fresh copy of the default wake word settings."""
+    return {**DEFAULT_WAKE_SETTINGS, "wakeWords": list(DEFAULT_WAKE_SETTINGS["wakeWords"])}
+
+
+def normalize_wake_settings(
+    raw: Any,
+    base: Optional[Dict[str, Any]] = None,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Validate a (partial) settings payload and merge it onto ``base``.
+
+    Returns ``(settings, "")`` on success or ``(None, reason)`` when invalid.
+    Keys missing from ``raw`` keep their value from ``base`` (or the defaults).
+    """
+    if not isinstance(raw, dict):
+        return None, "설정 형식이 올바르지 않습니다."
+
+    merged = default_wake_settings()
+    if base:
+        merged.update({k: base[k] for k in DEFAULT_WAKE_SETTINGS if k in base})
+
+    if "enabled" in raw:
+        if not isinstance(raw["enabled"], bool):
+            return None, "enabled 값은 true/false 여야 합니다."
+        merged["enabled"] = raw["enabled"]
+
+    if "prefixOnly" in raw:
+        if not isinstance(raw["prefixOnly"], bool):
+            return None, "prefixOnly 값은 true/false 여야 합니다."
+        merged["prefixOnly"] = raw["prefixOnly"]
+
+    if "sensitivity" in raw:
+        value = raw["sensitivity"]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None, "민감도는 0.0~1.0 사이 숫자여야 합니다."
+        if not 0.0 <= float(value) <= 1.0:
+            return None, "민감도는 0.0~1.0 사이 숫자여야 합니다."
+        merged["sensitivity"] = float(value)
+
+    if "wakeWords" in raw:
+        words = raw["wakeWords"]
+        if isinstance(words, str):
+            words = [w for w in words.split(",")]
+        if not isinstance(words, list) or not words:
+            return None, "호출어를 1개 이상 입력해 주세요."
+        cleaned: List[str] = []
+        for word in words:
+            if not isinstance(word, str):
+                return None, "호출어는 문자열이어야 합니다."
+            ok, reason = validate_wake_word(word)
+            if not ok:
+                return None, f"'{word.strip()}': {reason}"
+            stripped = word.strip()
+            if stripped not in cleaned:
+                cleaned.append(stripped)
+        merged["wakeWords"] = cleaned
+
+    return merged, ""
+
+
+def build_wake_config(settings: Dict[str, Any]) -> WakeWordConfig:
+    """Translate persisted settings into an immutable WakeWordConfig."""
+    return WakeWordConfig(
+        wake_words=tuple(settings.get("wakeWords") or DEFAULT_WAKE_SETTINGS["wakeWords"]),
+        sensitivity=float(settings.get("sensitivity", DEFAULT_WAKE_SETTINGS["sensitivity"])),
+        prefix_only=bool(settings.get("prefixOnly", DEFAULT_WAKE_SETTINGS["prefixOnly"])),
+    )
+
+
+def build_wake_machine(
+    settings: Dict[str, Any],
+    clock: Callable[[], float] = time.monotonic,
+) -> WakeWordStateMachine:
+    """Create a state machine from persisted settings (enabled flag included)."""
+    machine = WakeWordStateMachine(build_wake_config(settings), clock=clock)
+    machine.set_enabled(bool(settings.get("enabled", False)))
+    return machine

@@ -56,6 +56,40 @@ class LocalStorage:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.commit()
+
+    def get_setting(self, key: str, default: Any = None) -> Any:
+        """Return a JSON-decoded setting value, or ``default`` when missing or unreadable."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT value_json FROM settings WHERE key = ?", (key,)).fetchone()
+        if row is None:
+            return default
+        try:
+            return json.loads(row["value_json"])
+        except json.JSONDecodeError:
+            return default
+
+    def set_setting(self, key: str, value: Any) -> None:
+        """Insert or replace a JSON-encodable setting value."""
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (key, json.dumps(value, ensure_ascii=False), datetime.now().isoformat()),
+            )
             conn.commit()
 
     def save_judgment(self, result: dict[str, Any]) -> int:

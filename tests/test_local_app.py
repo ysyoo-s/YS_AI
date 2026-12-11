@@ -1,7 +1,9 @@
 import json
 import tempfile
 import threading
+import time
 import unittest
+import urllib.error
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -95,6 +97,113 @@ class TestLocalAppServer(unittest.TestCase):
         status, cleared = self._request("DELETE", "/api/history")
         self.assertEqual(status, 200)
         self.assertTrue(cleared["ok"])
+
+    def _request_error(self, method: str, path: str, payload=None):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._request(method, path, payload)
+        err = ctx.exception
+        try:
+            return err.code, json.loads(err.read().decode("utf-8"))
+        finally:
+            err.close()
+
+    def _enable_wake_word(self):
+        status, saved = self._request("POST", "/api/wake-word/config", {"enabled": True})
+        self.assertEqual(status, 200)
+        self.assertTrue(saved["enabled"])
+
+    # --- Phase 2: wake word API -------------------------------------------------
+
+    def test_wake_word_config_defaults(self):
+        status, cfg = self._request("GET", "/api/wake-word/config")
+        self.assertEqual(status, 200)
+        self.assertFalse(cfg["enabled"])
+        self.assertEqual(cfg["wakeWords"], ["자비스", "헤이 자비스"])
+        self.assertAlmostEqual(cfg["sensitivity"], 0.75)
+        self.assertTrue(cfg["prefixOnly"])
+        self.assertEqual(cfg["state"], "idle")
+
+    def test_wake_word_config_save_and_reload(self):
+        payload = {"enabled": True, "wakeWords": ["비서야", "헤이 비서"], "sensitivity": 0.5, "prefixOnly": False}
+        status, saved = self._request("POST", "/api/wake-word/config", payload)
+        self.assertEqual(status, 200)
+        status, cfg = self._request("GET", "/api/wake-word/config")
+        self.assertEqual(status, 200)
+        for key, value in payload.items():
+            self.assertEqual(cfg[key], value)
+
+        # Persisted in SQLite: a fresh server on the same data dir sees the same settings.
+        other = create_server("127.0.0.1", 0, base_dir=self.base_dir)
+        try:
+            thread = threading.Thread(target=other.serve_forever, daemon=True)
+            thread.start()
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{other.server_address[1]}/api/wake-word/config", timeout=5
+            ) as resp:
+                reloaded = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(reloaded["wakeWords"], ["비서야", "헤이 비서"])
+        finally:
+            other.shutdown()
+            other.server_close()
+
+    def test_wake_word_config_rejects_short_words(self):
+        for bad in (["야"], [""], []):
+            status, body = self._request_error("POST", "/api/wake-word/config", {"wakeWords": bad})
+            self.assertEqual(status, 400)
+            self.assertIn("error", body)
+        status, cfg = self._request("GET", "/api/wake-word/config")
+        self.assertEqual(cfg["wakeWords"], ["자비스", "헤이 자비스"])
+
+    def test_wake_word_disabled_is_ignored(self):
+        status, res = self._request("POST", "/api/wake-word/process", {"transcript": "자비스 커피 4500원"})
+        self.assertEqual(status, 200)
+        self.assertEqual(res["action"], "ignored")
+        self.assertEqual(res["reason"], "disabled")
+
+    def test_wake_word_prompt_then_command(self):
+        self._enable_wake_word()
+        status, res = self._request("POST", "/api/wake-word/process", {"transcript": "자비스"})
+        self.assertEqual(status, 200)
+        self.assertEqual(res["action"], "prompt_command")
+        self.assertEqual(res["state"], "listening_command")
+
+        status, res = self._request("POST", "/api/wake-word/process", {"transcript": "내일 오후 3시 회의 잡아줘"})
+        self.assertEqual(status, 200)
+        self.assertEqual(res["action"], "execute_command")
+        self.assertEqual(res["command"], "내일 오후 3시 회의 잡아줘")
+        self.assertEqual(res["state"], "idle")
+
+    def test_wake_word_continuous_utterance_strips_prefix(self):
+        self._enable_wake_word()
+        status, res = self._request("POST", "/api/wake-word/process", {"transcript": "자비스 커피 4500원"})
+        self.assertEqual(status, 200)
+        self.assertEqual(res["action"], "execute_command")
+        self.assertEqual(res["wake_word"], "자비스")
+        self.assertEqual(res["command"], "커피 4500원")
+
+    def test_wake_word_tts_echo_guard(self):
+        self._enable_wake_word()
+        status, res = self._request("POST", "/api/wake-word/tts", {"event": "start"})
+        self.assertEqual(status, 200)
+        self.assertEqual(res["state"], "speaking")
+
+        status, res = self._request("POST", "/api/wake-word/process", {"transcript": "자비스"})
+        self.assertEqual(res["action"], "ignored")
+        self.assertEqual(res["reason"], "speaking_echo_guard")
+
+        status, res = self._request("POST", "/api/wake-word/tts", {"event": "end"})
+        self.assertEqual(res["state"], "idle")
+        status, res = self._request("POST", "/api/wake-word/process", {"transcript": "자비스"})
+        self.assertEqual(res["action"], "ignored")
+        self.assertEqual(res["reason"], "tts_cooldown")
+
+        time.sleep(0.35)
+        status, res = self._request("POST", "/api/wake-word/process", {"transcript": "자비스"})
+        self.assertEqual(res["action"], "prompt_command")
+
+    def test_wake_word_tts_rejects_unknown_event(self):
+        status, body = self._request_error("POST", "/api/wake-word/tts", {"event": "pause"})
+        self.assertEqual(status, 400)
 
 
 if __name__ == "__main__":
