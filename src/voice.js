@@ -155,44 +155,66 @@ export class VoiceController {
     if (!this.canvas || !this.ctx) return;
     const { width, height } = this.canvas;
     const ctx = this.ctx;
+    const cx = width / 2;
+    const cy = height / 2;
+    const baseRadius = Math.min(cx, cy) - 24;
+
     ctx.clearRect(0, 0, width, height);
-    ctx.strokeStyle = '#cfc9bc';
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(0, height / 2);
-    ctx.lineTo(width, height / 2);
-    ctx.stroke();
+    const ticks = 48;
+    for (let i = 0; i < ticks; i++) {
+      const angle = (i / ticks) * Math.PI * 2;
+      const len = i % 4 === 0 ? 7 : 3.5;
+      const x1 = cx + Math.cos(angle) * baseRadius;
+      const y1 = cy + Math.sin(angle) * baseRadius;
+      const x2 = cx + Math.cos(angle) * (baseRadius + len);
+      const y2 = cy + Math.sin(angle) * (baseRadius + len);
+
+      ctx.strokeStyle = i % 4 === 0 ? 'rgba(0, 229, 255, 0.55)' : 'rgba(0, 229, 255, 0.22)';
+      ctx.lineWidth = i % 4 === 0 ? 1.8 : 1;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+    }
   }
 
   _drawActiveWave() {
     if (!this.canvas || !this.ctx) return;
     const { width, height } = this.canvas;
     const ctx = this.ctx;
+    const cx = width / 2;
+    const cy = height / 2;
+    const baseRadius = Math.min(cx, cy) - 26;
+
     ctx.clearRect(0, 0, width, height);
+    const bars = 48;
 
-    const bars = 36;
-    const gap = width / bars;
-    ctx.fillStyle = '#c94a2b';
-
+    let freqData = null;
     if (this.analyser) {
-      const data = new Uint8Array(this.analyser.frequencyBinCount);
-      this.analyser.getByteFrequencyData(data);
-      for (let i = 0; i < bars; i++) {
-        const value = data[i % data.length] / 255;
-        const barHeight = Math.max(4, value * (height - 8));
-        const x = i * gap + gap * 0.25;
-        const y = (height - barHeight) / 2;
-        ctx.fillRect(x, y, gap * 0.5, barHeight);
-      }
+      freqData = new Uint8Array(this.analyser.frequencyBinCount);
+      this.analyser.getByteFrequencyData(freqData);
     } else {
-      this.phase += 0.14;
-      for (let i = 0; i < bars; i++) {
-        const wave = Math.abs(Math.sin(this.phase + i * 0.35));
-        const barHeight = 6 + wave * (height - 16);
-        const x = i * gap + gap * 0.25;
-        const y = (height - barHeight) / 2;
-        ctx.fillRect(x, y, gap * 0.5, barHeight);
-      }
+      this.phase += 0.16;
+    }
+
+    for (let i = 0; i < bars; i++) {
+      const angle = (i / bars) * Math.PI * 2;
+      const value = freqData
+        ? freqData[i % freqData.length] / 255
+        : 0.25 + 0.75 * Math.abs(Math.sin(this.phase + i * 0.42));
+      const spike = 5 + value * 20;
+
+      const x1 = cx + Math.cos(angle) * baseRadius;
+      const y1 = cy + Math.sin(angle) * baseRadius;
+      const x2 = cx + Math.cos(angle) * (baseRadius + spike);
+      const y2 = cy + Math.sin(angle) * (baseRadius + spike);
+
+      ctx.strokeStyle = value > 0.6 ? 'rgba(255, 59, 92, 0.9)' : 'rgba(0, 229, 255, 0.85)';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
     }
   }
 }

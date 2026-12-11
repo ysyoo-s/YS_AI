@@ -46,6 +46,8 @@ function saveLocalHistory() {
 }
 
 const el = {
+  jarvisOrb: document.getElementById('jarvis-orb'),
+  hudClock: document.getElementById('hud-clock'),
   micBtn: document.getElementById('mic-btn'),
   micStatus: document.getElementById('mic-status'),
   micHint: document.getElementById('mic-hint'),
@@ -153,7 +155,11 @@ function renderJudgment(result) {
           <span class="badge badge-intent">${escapeHtml(result.intentLabel)}</span>
           <span class="badge ${urgencyClass}">긴급도: ${escapeHtml(result.urgencyLabel)}</span>
         </div>
-        <span class="confidence-text">신뢰도 ${confidencePct}% · ${escapeHtml(result.engine)}</span>
+        <span class="confidence-text">CONFIDENCE ${confidencePct}% · ${escapeHtml(result.engine)}</span>
+      </div>
+
+      <div class="confidence-bar" aria-hidden="true">
+        <div class="confidence-bar-fill" style="width: ${confidencePct}%"></div>
       </div>
 
       <p class="judgment-summary">${escapeHtml(result.summary)}</p>
@@ -266,7 +272,8 @@ async function runJudgment(text) {
   }
 
   el.analyzeBtn.disabled = true;
-  el.analyzeBtn.textContent = '판단 중…';
+  el.analyzeBtn.textContent = 'ANALYZING…';
+  if (el.jarvisOrb) el.jarvisOrb.classList.add('is-analyzing');
 
   try {
     let result;
@@ -307,7 +314,8 @@ async function runJudgment(text) {
     showToast(err.message);
   } finally {
     el.analyzeBtn.disabled = false;
-    el.analyzeBtn.textContent = '내용 판단하기';
+    el.analyzeBtn.textContent = '내용 판단 실행';
+    if (el.jarvisOrb) el.jarvisOrb.classList.remove('is-analyzing');
   }
 }
 
@@ -320,7 +328,18 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
+function startHudClock() {
+  if (!el.hudClock) return;
+  const tick = () => {
+    const now = new Date();
+    el.hudClock.textContent = now.toTimeString().slice(0, 8);
+  };
+  tick();
+  setInterval(tick, 1000);
+}
+
 async function init() {
+  startHudClock();
   updateEngineBadge();
   updateTtsButton();
   renderSamples();
@@ -345,10 +364,11 @@ async function init() {
     },
     onStateChange: (listening) => {
       el.micBtn.classList.toggle('is-listening', listening);
+      if (el.jarvisOrb) el.jarvisOrb.classList.toggle('is-listening', listening);
       el.micBtn.setAttribute('aria-pressed', String(listening));
       el.micStatus.textContent = listening
-        ? '듣고 있습니다… 말씀이 끝나면 자동으로 판단합니다'
-        : '마이크를 눌러 말씀해 주세요';
+        ? 'LISTENING… 말씀이 끝나면 자동으로 판단합니다'
+        : '코어를 클릭해 음성 명령을 시작하세요';
     },
     onError: (msg) => {
       showToast(msg);
