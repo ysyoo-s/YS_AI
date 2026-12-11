@@ -102,7 +102,28 @@
         <button type="button" id="close-modal-btn" class="btn btn-ghost" aria-label="닫기">닫기</button>
       </div>
       <div class="form-field">
-        <label for="gemini-key-input">Google Gemini API Key (선택 사항 · 무료 티어)</label>
+        <label for="engine-mode-select">판단 엔진 선택</label>
+        <select id="engine-mode-select" class="form-input">
+          <option value="local">로컬 한국어 판단 엔진 (무료 · 즉시 동작)</option>
+          <option value="ollama">Ollama 로컬 LLM (무료 · 완전 오프라인)</option>
+          <option value="gemini">Google Gemini 2.5 Flash (무료 티어 API)</option>
+        </select>
+      </div>
+      <div class="form-field">
+        <label for="ollama-model-input">Ollama 로컬 모델명 (Ollama 선택 시)</label>
+        <input
+          type="text"
+          id="ollama-model-input"
+          class="form-input"
+          placeholder="gemma3 또는 qwen2.5"
+          value="gemma3"
+        />
+        <p class="form-help">
+          PC에 Ollama가 실행 중이면 완전 오프라인 무료 LLM으로 발화를 판단합니다.
+        </p>
+      </div>
+      <div class="form-field">
+        <label for="gemini-key-input">Google Gemini API Key (Gemini 선택 시)</label>
         <input
           type="password"
           id="gemini-key-input"
@@ -111,7 +132,7 @@
           autocomplete="off"
         />
         <p class="form-help">
-          키는 브라우저 로컬 저장소에만 보관되며 외부 서버로 전송되지 않습니다. 비워두면 API 키 없이 로컬 한국어 판단 엔진으로 동작합니다.
+          키는 브라우저 로컬 저장소에만 보관됩니다.
         </p>
       </div>
       <div class="modal-footer">

@@ -32,8 +32,34 @@ function downloadBlob(filename, content, mimeType) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export async function executePluginAction(action) {
+export async function executePluginAction(action, { useLocalBackend = false } = {}) {
   const payload = action.payload || {};
+
+  if (useLocalBackend && ['doc_create', 'sheet_append', 'calendar_create'].includes(action.type)) {
+    try {
+      const resp = await fetch('/api/execute', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action }),
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        if (action.type === 'calendar_create') {
+          const dates = toGoogleCalendarDates(payload.datetime);
+          const params = new URLSearchParams({
+            action: 'TEMPLATE',
+            text: payload.title || action.title || '새 일정',
+            dates,
+            details: payload.description || '',
+          });
+          window.open(`https://calendar.google.com/calendar/render?${params.toString()}`, '_blank', 'noopener,noreferrer');
+        }
+        return { ok: true, message: data.message || '로컬 파일로 저장했습니다.', savedPath: data.savedPath };
+      }
+    } catch {
+      // Fall through to browser-only export if backend is unavailable.
+    }
+  }
 
   switch (action.type) {
     case 'calendar_create': {

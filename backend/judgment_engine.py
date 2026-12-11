@@ -1,0 +1,400 @@
+"""Python local intent & content judgment engine.
+
+Supports:
+1. Built-in zero-dependency Korean parser (works offline immediately)
+2. Local Ollama LLM (free, offline, http://localhost:11434)
+3. Google Gemini API (free tier, gemini-2.5-flash)
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta
+from typing import Any
+
+INTENT_LABELS = {
+    "schedule": "일정 등록",
+    "memo": "메모 · 회의록",
+    "email": "메일 초안",
+    "expense": "지출 · 데이터 기록",
+    "multi_action": "복합 작업",
+    "question": "질문 · 확인",
+}
+
+URGENCY_LABELS = {
+    "high": "긴급",
+    "medium": "우선",
+    "normal": "보통",
+}
+
+
+def parse_korean_datetime(text: str, base_dt: datetime | None = None) -> dict[str, Any]:
+    target = (base_dt or datetime.now()).replace(second=0, microsecond=0)
+    matched_date = False
+    matched_time = False
+
+    if re.search(r"모레", text):
+        target += timedelta(days=2)
+        matched_date = True
+    elif re.search(r"내일", text):
+        target += timedelta(days=1)
+        matched_date = True
+    elif re.search(r"오늘", text):
+        matched_date = True
+    elif re.search(r"다음\s*주", text):
+        target += timedelta(days=7)
+        matched_date = True
+
+    md = re.search(r"(\d{1,2})\s*월\s*(\d{1,2})\s*일", text)
+    if md:
+        month, day = int(md.group(1)), int(md.group(2))
+        try:
+            target = target.replace(month=month, day=day)
+            matched_date = True
+        except ValueError:
+            pass
+
+    tm = re.search(r"(오전|오후|저녁|아침|밤)?\s*(\d{1,2})\s*시(?:\s*(\d{1,2})\s*분|\s*(반))?", text)
+    if tm:
+        meridiem = tm.group(1) or ""
+        hour = int(tm.group(2))
+        minute = 30 if tm.group(4) == "반" else (int(tm.group(3)) if tm.group(3) else 0)
+        if re.search(r"(오후|저녁|밤)", meridiem) and hour < 12:
+            hour += 12
+        elif re.search(r"(오전|아침)", meridiem) and hour == 12:
+            hour = 0
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            target = target.replace(hour=hour, minute=minute)
+            matched_time = True
+    elif matched_date:
+        target = target.replace(hour=10, minute=0)
+
+    return {
+        "matched": matched_date or matched_time,
+        "isoLocal": target.strftime("%Y-%m-%dT%H:%M:00"),
+        "display": target.strftime("%Y.%m.%d %H:%M"),
+    }
+
+
+def parse_korean_amount(text: str) -> int | None:
+    mc = re.search(r"(\d+)\s*만\s*(?:(\d+)\s*천)?\s*원", text)
+    if mc:
+        return int(mc.group(1)) * 10000 + (int(mc.group(2)) * 1000 if mc.group(2) else 0)
+
+    co = re.search(r"(\d+)\s*천\s*원", text)
+    if co:
+        return int(co.group(1)) * 1000
+
+    pl = re.search(r"(\d[\d,]*)\s*원", text)
+    if pl:
+        return int(pl.group(1).replace(",", ""))
+
+    return None
+
+
+def judge_locally(transcript: str, base_dt: datetime | None = None) -> dict[str, Any]:
+    text = (transcript or "").strip()
+    actions: list[dict[str, Any]] = []
+    reasons: list[str] = []
+
+    if re.search(r"(긴급|급해|당장|바로|장애|오류|중요|마감|빨리)", text):
+        urgency = "high"
+    elif re.search(r"(오늘\s*안|잊지\s*말|꼭|확인해)", text):
+        urgency = "medium"
+    else:
+        urgency = "normal"
+
+    date_info = parse_korean_datetime(text, base_dt)
+    amount = parse_korean_amount(text)
+
+    is_schedule = bool(
+        re.search(r"(일정|미팅|회의\s*잡|약속|예약|리마인더|캘린더|만나|잡아줘|등록해)", text)
+        or (date_info["matched"] and re.search(r"(시|회의|미팅|병원|점심|저녁|출장|발표)", text))
+    )
+    is_memo = bool(re.search(r"(회의록|메모|정리해|요약해|기록해|템플릿|문서|아이디어)", text))
+    is_email = bool(re.search(r"(메일|이메일|답장|회신|발송|보내줘)", text))
+    is_expense = amount is not None or bool(
+        re.search(r"(지출|결제|가계부|비용|영수증|시트|매출|정산)", text)
+    )
+
+    now_ms = int(time.time() * 1000)
+
+    if is_schedule:
+        clean_title = re.sub(r"(오늘|내일|모레|다음\s*주)", "", text)
+        clean_title = re.sub(r"(\d{1,2}\s*월\s*\d{1,2}\s*일)", "", clean_title)
+        clean_title = re.sub(
+            r"(오전|오후|저녁|아침|밤)?\s*\d{1,2}\s*시(\s*\d{1,2}\s*분|\s*반)?",
+            "",
+            clean_title,
+        )
+        clean_title = re.sub(
+            r"(에|쯤|으로|일정|캘린더|등록해줘|잡아줘|추가해줘|잡아야\s*해|그리고.*$)",
+            "",
+            clean_title,
+        ).strip() or "새 일정"
+
+        actions.append(
+            {
+                "id": f"act_cal_{now_ms}",
+                "type": "calendar_create",
+                "plugin": "Google Calendar / 로컬 .ics",
+                "title": clean_title[:40],
+                "detail": date_info["display"],
+                "payload": {
+                    "title": clean_title[:40],
+                    "datetime": date_info["isoLocal"],
+                    "description": text,
+                },
+            }
+        )
+        reasons.append(f"시간/일정 표현({date_info['display']})이 감지되어 일정 등록 및 로컬 .ics 저장을 제안했습니다.")
+
+    if is_memo:
+        doc_title = (
+            "음성 회의록 정리"
+            if "회의록" in text
+            else ("아이디어 메모" if "아이디어" in text else "음성 메모 정리")
+        )
+        actions.append(
+            {
+                "id": f"act_doc_{now_ms + 1}",
+                "type": "doc_create",
+                "plugin": "로컬 Markdown / Docs",
+                "title": doc_title,
+                "detail": "data/notes/ 폴더에 마크다운 파일로 즉시 저장",
+                "payload": {
+                    "title": doc_title,
+                    "content": text,
+                    "createdAt": date_info["display"],
+                },
+            }
+        )
+        reasons.append("기록·문서화 의도가 감지되어 로컬 마크다운 문서 저장을 구성했습니다.")
+
+    if is_email:
+        rm = re.search(r"([가-힣a-zA-Z0-9._-]+)(?:님|팀장|대리|과장|대표)?에게", text)
+        recipient = rm.group(1) if rm else "수신자 미지정"
+        actions.append(
+            {
+                "id": f"act_mail_{now_ms + 2}",
+                "type": "email_draft",
+                "plugin": "Gmail",
+                "title": f"{recipient} 앞 메일 초안",
+                "detail": "Gmail 작성 화면으로 초안 열기",
+                "payload": {
+                    "to": "",
+                    "subject": f"[비서 초안] {text[:28]}",
+                    "body": f"안녕하세요,\n\n{text}\n\n확인 부탁드립니다.",
+                },
+            }
+        )
+        reasons.append("메일 발송/답장 요청이 감지되어 Gmail 초안 생성을 준비했습니다.")
+
+    if is_expense:
+        category = (
+            "식비"
+            if re.search(r"(커피|식사|점심|저녁|밥)", text)
+            else ("교통비" if re.search(r"(택시|교통|버스|지하철)", text) else "일반")
+        )
+        actions.append(
+            {
+                "id": f"act_sheet_{now_ms + 3}",
+                "type": "sheet_append",
+                "plugin": "로컬 CSV / Google Sheets",
+                "title": f"{amount:,}원 기록" if amount is not None else "데이터 행 기록",
+                "detail": "data/logs/expenses.csv에 누적 기록",
+                "payload": {
+                    "date": date_info["isoLocal"][:10],
+                    "category": category,
+                    "amount": amount if amount is not None else 0,
+                    "memo": text,
+                },
+            }
+        )
+        if amount is not None:
+            reasons.append(f"금액({amount:,}원)과 기록 의도가 감지되어 로컬 CSV 시트 기록을 제안했습니다.")
+        else:
+            reasons.append("데이터 기록 의도가 감지되어 로컬 CSV 시트 기록을 제안했습니다.")
+
+    if len(actions) > 1:
+        intent = "multi_action"
+    elif is_schedule:
+        intent = "schedule"
+    elif is_memo:
+        intent = "memo"
+    elif is_email:
+        intent = "email"
+    elif is_expense:
+        intent = "expense"
+    else:
+        intent = "question"
+        reasons.append("특정 외부 도구 실행보다는 일반 질문·확인 발화로 판단했습니다.")
+
+    confidence = min(0.96, 0.84 + len(actions) * 0.04) if actions else 0.78
+    summary = (
+        " + ".join(f"[{a['plugin']}] {a['title']}" for a in actions)
+        if actions
+        else f'일반 발화 분석: "{text[:48]}"'
+    )
+    reply_text = (
+        f"{', '.join(a['title'] for a in actions)} 작업을 준비했습니다. 아래 카드에서 확인 후 실행해 주세요."
+        if actions
+        else "말씀하신 내용을 확인했습니다. 일정 등록, 메모 정리, 메일 초안, 지출 기록이 필요하면 편하게 말씀해 주세요."
+    )
+
+    return {
+        "engine": "local-python",
+        "transcript": text,
+        "intent": intent,
+        "intentLabel": INTENT_LABELS[intent],
+        "urgency": urgency,
+        "urgencyLabel": URGENCY_LABELS[urgency],
+        "confidence": confidence,
+        "summary": summary,
+        "reasoning": " ".join(reasons),
+        "reply_text": reply_text,
+        "actions": actions,
+        "timestamp": datetime.now().isoformat(),
+    }
+
+
+def is_ollama_available(ollama_url: str = "http://127.0.0.1:11434") -> bool:
+    try:
+        req = urllib.request.Request(f"{ollama_url.rstrip('/')}/api/tags", method="GET")
+        with urllib.request.urlopen(req, timeout=1.2) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def _normalize_llm_result(parsed: dict[str, Any], transcript: str, engine_name: str) -> dict[str, Any]:
+    intent = parsed.get("intent", "question")
+    urgency = parsed.get("urgency", "normal")
+    now_ms = int(time.time() * 1000)
+    raw_actions = parsed.get("actions") if isinstance(parsed.get("actions"), list) else []
+    actions = [
+        {
+            "id": f"act_{engine_name}_{now_ms}_{idx}",
+            "type": a.get("type", "doc_create"),
+            "plugin": a.get("plugin", "Assistant Action"),
+            "title": a.get("title", "작업 실행"),
+            "detail": a.get("detail", ""),
+            "payload": a.get("payload", {}),
+        }
+        for idx, a in enumerate(raw_actions)
+        if isinstance(a, dict)
+    ]
+    return {
+        "engine": engine_name,
+        "transcript": transcript,
+        "intent": intent,
+        "intentLabel": INTENT_LABELS.get(intent, intent),
+        "urgency": urgency,
+        "urgencyLabel": URGENCY_LABELS.get(urgency, urgency),
+        "confidence": float(parsed.get("confidence", 0.9)),
+        "summary": parsed.get("summary") or transcript,
+        "reasoning": parsed.get("reasoning") or f"{engine_name} 모델이 발화를 분석했습니다.",
+        "reply_text": parsed.get("reply_text") or "분석을 완료했습니다.",
+        "actions": actions,
+        "timestamp": datetime.now().isoformat(),
+    }
+
+
+def _build_llm_prompt(transcript: str) -> str:
+    return (
+        "당신은 한국어 음성 비서의 내용 판단 엔진입니다.\n"
+        "아래 발화를 분석해 순수 JSON 객체만 반환하세요.\n"
+        '필드: intent("schedule"|"memo"|"email"|"expense"|"multi_action"|"question"), '
+        'urgency("high"|"medium"|"normal"), confidence(0~1), summary, reasoning, reply_text, '
+        'actions([{type:"calendar_create"|"doc_create"|"email_draft"|"sheet_append", plugin, title, detail, payload}]).\n'
+        f"현재 시각: {datetime.now().isoformat()}\n"
+        f'사용자 발화: "{transcript}"'
+    )
+
+
+def judge_with_ollama(
+    transcript: str,
+    model: str = "gemma3",
+    ollama_url: str = "http://127.0.0.1:11434",
+) -> dict[str, Any]:
+    body = json.dumps(
+        {
+            "model": model,
+            "prompt": _build_llm_prompt(transcript),
+            "format": "json",
+            "stream": False,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        f"{ollama_url.rstrip('/')}/api/generate",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    parsed = json.loads(data.get("response", "{}"))
+    return _normalize_llm_result(parsed, transcript, f"ollama:{model}")
+
+
+def judge_with_gemini(transcript: str, api_key: str) -> dict[str, Any]:
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"gemini-2.5-flash:generateContent?key={urllib.parse.quote(api_key)}"
+    )
+    body = json.dumps(
+        {
+            "contents": [{"parts": [{"text": _build_llm_prompt(transcript)}]}],
+            "generationConfig": {
+                "temperature": 0.2,
+                "responseMimeType": "application/json",
+            },
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    raw = data["candidates"][0]["content"]["parts"][0]["text"]
+    parsed = json.loads(raw)
+    return _normalize_llm_result(parsed, transcript, "gemini-2.5-flash")
+
+
+def judge_utterance(
+    transcript: str,
+    *,
+    engine: str = "auto",
+    gemini_api_key: str = "",
+    ollama_model: str = "gemma3",
+    ollama_url: str = "http://127.0.0.1:11434",
+) -> dict[str, Any]:
+    cleaned = (transcript or "").strip()
+    if not cleaned:
+        raise ValueError("분석할 발화 내용이 비어 있습니다.")
+
+    if engine == "gemini" or (engine == "auto" and gemini_api_key):
+        try:
+            return judge_with_gemini(cleaned, gemini_api_key)
+        except Exception as exc:
+            fb = judge_locally(cleaned)
+            fb["reasoning"] += f" (Gemini 호출 실패로 로컬 엔진 사용: {exc})"
+            return fb
+
+    if engine == "ollama":
+        try:
+            return judge_with_ollama(cleaned, model=ollama_model, ollama_url=ollama_url)
+        except Exception as exc:
+            fb = judge_locally(cleaned)
+            fb["reasoning"] += f" (Ollama 호출 실패로 로컬 엔진 사용: {exc})"
+            return fb
+
+    return judge_locally(cleaned)

@@ -5,6 +5,8 @@ import { executePluginAction } from './plugins.js';
 const STORAGE_KEYS = {
   HISTORY: 'voice_assistant_history_v1',
   GEMINI_KEY: 'voice_assistant_gemini_key_v1',
+  ENGINE_MODE: 'voice_assistant_engine_mode_v1',
+  OLLAMA_MODEL: 'voice_assistant_ollama_model_v1',
   TTS_ENABLED: 'voice_assistant_tts_v1',
 };
 
@@ -16,14 +18,18 @@ const SAMPLE_UTTERANCES = [
 ];
 
 const state = {
+  localBackend: false,
+  ollamaAvailable: false,
   currentJudgment: null,
   completedActionIds: new Set(),
-  history: loadHistory(),
+  history: loadLocalHistory(),
+  engineMode: localStorage.getItem(STORAGE_KEYS.ENGINE_MODE) || 'local',
+  ollamaModel: localStorage.getItem(STORAGE_KEYS.OLLAMA_MODEL) || 'gemma3',
   geminiApiKey: localStorage.getItem(STORAGE_KEYS.GEMINI_KEY) || '',
   ttsEnabled: localStorage.getItem(STORAGE_KEYS.TTS_ENABLED) !== 'false',
 };
 
-function loadHistory() {
+function loadLocalHistory() {
   try {
     return JSON.parse(localStorage.getItem(STORAGE_KEYS.HISTORY) || '[]');
   } catch {
@@ -31,9 +37,9 @@ function loadHistory() {
   }
 }
 
-function saveHistory() {
+function saveLocalHistory() {
   try {
-    localStorage.setItem(STORAGE_KEYS.HISTORY, JSON.stringify(state.history.slice(0, 20)));
+    localStorage.setItem(STORAGE_KEYS.HISTORY, JSON.stringify(state.history.slice(0, 30)));
   } catch {
     // Ignore storage quota errors
   }
@@ -55,6 +61,8 @@ const el = {
   settingsModal: document.getElementById('settings-modal'),
   closeModalBtn: document.getElementById('close-modal-btn'),
   saveSettingsBtn: document.getElementById('save-settings-btn'),
+  engineModeSelect: document.getElementById('engine-mode-select'),
+  ollamaModelInput: document.getElementById('ollama-model-input'),
   geminiKeyInput: document.getElementById('gemini-key-input'),
   engineLabel: document.getElementById('engine-label'),
   toast: document.getElementById('toast'),
@@ -67,13 +75,20 @@ function showToast(message) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     el.toast.classList.remove('is-visible');
-  }, 2600);
+  }, 2800);
 }
 
 function updateEngineBadge() {
-  el.engineLabel.textContent = state.geminiApiKey
-    ? 'Gemini 2.5 Flash (무료 API)'
-    : '로컬 한국어 판단 엔진 (무료)';
+  const prefix = state.localBackend ? '로컬 앱 · ' : '';
+  if (state.engineMode === 'gemini' && state.geminiApiKey) {
+    el.engineLabel.textContent = `${prefix}Gemini 2.5 Flash (무료 API)`;
+  } else if (state.engineMode === 'ollama') {
+    el.engineLabel.textContent = `${prefix}Ollama (${state.ollamaModel})`;
+  } else {
+    el.engineLabel.textContent = state.localBackend
+      ? '로컬 앱 (Python · SQLite)'
+      : '로컬 한국어 판단 엔진 (무료)';
+  }
 }
 
 function updateTtsButton() {
@@ -172,7 +187,9 @@ function renderJudgment(result) {
       const actionId = btn.dataset.actionId;
       const action = result.actions.find((a) => a.id === actionId);
       if (!action) return;
-      const outcome = await executePluginAction(action);
+      const outcome = await executePluginAction(action, {
+        useLocalBackend: state.localBackend,
+      });
       if (outcome.ok) {
         state.completedActionIds.add(action.id);
         renderJudgment(result);
@@ -216,6 +233,31 @@ function renderHistory() {
   });
 }
 
+async function detectLocalBackend() {
+  try {
+    const resp = await fetch('/api/health', { cache: 'no-store' });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    if (data && data.ok) {
+      state.localBackend = true;
+      state.ollamaAvailable = Boolean(data.ollamaAvailable);
+      updateEngineBadge();
+
+      const histResp = await fetch('/api/history', { cache: 'no-store' });
+      if (histResp.ok) {
+        const histData = await histResp.json();
+        if (Array.isArray(histData.items)) {
+          state.history = histData.items;
+          renderHistory();
+          renderJudgment(state.history[0] || null);
+        }
+      }
+    }
+  } catch {
+    state.localBackend = false;
+  }
+}
+
 async function runJudgment(text) {
   const cleaned = (text || '').trim();
   if (!cleaned) {
@@ -227,12 +269,34 @@ async function runJudgment(text) {
   el.analyzeBtn.textContent = '판단 중…';
 
   try {
-    const result = await judgeUtterance(cleaned, {
-      geminiApiKey: state.geminiApiKey,
-    });
+    let result;
+    if (state.localBackend) {
+      const resp = await fetch('/api/judge', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          transcript: cleaned,
+          engine: state.engineMode,
+          ollamaModel: state.ollamaModel,
+          geminiApiKey: state.geminiApiKey,
+        }),
+      });
+      if (!resp.ok) {
+        const errBody = await resp.json().catch(() => ({}));
+        throw new Error(errBody.error || `로컬 백엔드 오류 (${resp.status})`);
+      }
+      result = await resp.json();
+    } else {
+      result = await judgeUtterance(cleaned, {
+        geminiApiKey: state.engineMode === 'gemini' ? state.geminiApiKey : '',
+      });
+    }
+
     state.currentJudgment = result;
-    state.history = [result, ...state.history].slice(0, 20);
-    saveHistory();
+    state.history = [result, ...state.history].slice(0, 30);
+    if (!state.localBackend) {
+      saveLocalHistory();
+    }
     renderJudgment(result);
     renderHistory();
 
@@ -256,12 +320,14 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
-function init() {
+async function init() {
   updateEngineBadge();
   updateTtsButton();
   renderSamples();
   renderJudgment(state.history[0] || null);
   renderHistory();
+
+  await detectLocalBackend();
 
   if (!isSpeechRecognitionSupported()) {
     el.micHint.textContent =
@@ -308,16 +374,21 @@ function init() {
     showToast(state.ttsEnabled ? '음성 답변을 켰습니다.' : '음성 답변을 껐습니다.');
   });
 
-  el.clearHistoryBtn.addEventListener('click', () => {
+  el.clearHistoryBtn.addEventListener('click', async () => {
+    if (state.localBackend) {
+      await fetch('/api/history', { method: 'DELETE' }).catch(() => {});
+    }
     state.history = [];
     state.currentJudgment = null;
-    saveHistory();
+    saveLocalHistory();
     renderHistory();
     renderJudgment(null);
     showToast('기록을 모두 비웠습니다.');
   });
 
   el.settingsBtn.addEventListener('click', () => {
+    el.engineModeSelect.value = state.engineMode;
+    el.ollamaModelInput.value = state.ollamaModel;
     el.geminiKeyInput.value = state.geminiApiKey;
     el.settingsModal.hidden = false;
   });
@@ -333,16 +404,20 @@ function init() {
   });
 
   el.saveSettingsBtn.addEventListener('click', () => {
+    state.engineMode = el.engineModeSelect.value;
+    state.ollamaModel = el.ollamaModelInput.value.trim() || 'gemma3';
     state.geminiApiKey = el.geminiKeyInput.value.trim();
+
+    localStorage.setItem(STORAGE_KEYS.ENGINE_MODE, state.engineMode);
+    localStorage.setItem(STORAGE_KEYS.OLLAMA_MODEL, state.ollamaModel);
     if (state.geminiApiKey) {
       localStorage.setItem(STORAGE_KEYS.GEMINI_KEY, state.geminiApiKey);
-      showToast('Gemini API 키를 저장했습니다.');
     } else {
       localStorage.removeItem(STORAGE_KEYS.GEMINI_KEY);
-      showToast('로컬 무료 판단 엔진으로 전환했습니다.');
     }
     updateEngineBadge();
     el.settingsModal.hidden = true;
+    showToast('판단 엔진 설정을 저장했습니다.');
   });
 }
 
