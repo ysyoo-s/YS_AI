@@ -11,6 +11,38 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterator
 
+# MIGRATIONS[i] moves the schema from user_version i to i + 1. Append only, never edit a shipped step.
+MIGRATIONS: tuple[str, ...] = (
+    # v1: judgment history and settings (the schema shipped before versioning)
+    """
+    CREATE TABLE IF NOT EXISTS judgments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        timestamp TEXT NOT NULL,
+        engine TEXT NOT NULL,
+        transcript TEXT NOT NULL,
+        intent TEXT NOT NULL,
+        urgency TEXT NOT NULL,
+        confidence REAL NOT NULL,
+        summary TEXT NOT NULL,
+        payload_json TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY,
+        value_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+    """,
+    # v2: HUD theme / widget layout profiles
+    """
+    CREATE TABLE IF NOT EXISTS hud_profiles (
+        name TEXT PRIMARY KEY,
+        config_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+    """,
+)
+SCHEMA_VERSION = len(MIGRATIONS)
+
 
 class LocalStorage:
     def __init__(self, base_dir: Path | str):
@@ -41,31 +73,43 @@ class LocalStorage:
 
     def _init_db(self) -> None:
         with self._connect() as conn:
+            self._run_migrations(conn)
+
+    @staticmethod
+    def _run_migrations(conn: sqlite3.Connection) -> None:
+        """Bring the schema up to SCHEMA_VERSION using PRAGMA user_version.
+
+        Every step only creates what is missing, so a v0 file that already holds the
+        v1 tables (any pre-versioning assistant.db) keeps all of its rows.
+        """
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        for target, step in enumerate(MIGRATIONS, start=1):
+            if version < target:
+                conn.executescript(step)
+                conn.execute(f"PRAGMA user_version = {target}")
+        conn.commit()
+
+    def get_hud_profile(self, name: str = "default") -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT config_json FROM hud_profiles WHERE name = ?", (name,)).fetchone()
+        if row is None:
+            return None
+        try:
+            return json.loads(row["config_json"])
+        except json.JSONDecodeError:
+            return None
+
+    def save_hud_profile(self, config: dict[str, Any], name: str = "default") -> None:
+        with self._connect() as conn:
             conn.execute(
                 """
-                CREATE TABLE IF NOT EXISTS judgments (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    timestamp TEXT NOT NULL,
-                    engine TEXT NOT NULL,
-                    transcript TEXT NOT NULL,
-                    intent TEXT NOT NULL,
-                    urgency TEXT NOT NULL,
-                    confidence REAL NOT NULL,
-                    summary TEXT NOT NULL,
-                    payload_json TEXT NOT NULL
-                )
-                """
+                INSERT INTO hud_profiles (name, config_json, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(name) DO UPDATE SET
+                    config_json = excluded.config_json,
+                    updated_at = excluded.updated_at
+                """,
+                (name, json.dumps(config, ensure_ascii=False), datetime.now().isoformat()),
             )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS settings (
-                    key TEXT PRIMARY KEY,
-                    value_json TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                )
-                """
-            )
-            conn.commit()
 
     def get_setting(self, key: str, default: Any = None) -> Any:
         """Return a JSON-decoded setting value, or ``default`` when missing or unreadable."""

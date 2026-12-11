@@ -341,14 +341,35 @@ def transcribe_with_groq_whisper(wav_bytes: bytes, api_key: str) -> str:
         "https://api.groq.com/openai/v1/audio/transcriptions",
         data=body,
         headers={
-            "Authorization": f"Bearer {api_key}",
+            "Authorization": f"Bearer {api_key.strip()}",
             "Content-Type": f"multipart/form-data; boundary={boundary}",
+            # Cloudflare in front of Groq answers 403 to urllib's default User-Agent.
+            "User-Agent": "YS-AI/1.1",
+            "Accept": "application/json",
         },
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=20) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     return (data.get("text") or "").strip()
+
+
+def transcribe_with_google(pcm16_bytes: bytes, sample_rate: int) -> str:
+    """Free Korean STT via speech_recognition's Google Web Speech API."""
+    import speech_recognition as sr  # type: ignore
+
+    audio = sr.AudioData(pcm16_bytes, sample_rate, 2)
+    return sr.Recognizer().recognize_google(audio, language="ko-KR")
+
+
+def transcribe_pcm(pcm16_bytes: bytes, sample_rate: int, groq_api_key: str = "") -> str:
+    """Groq Whisper when a key is set, falling back to Google STT if Groq fails."""
+    if groq_api_key.strip():
+        try:
+            return transcribe_with_groq_whisper(pcm_to_wav_bytes(pcm16_bytes, sample_rate), groq_api_key)
+        except Exception as exc:
+            _logger.warning("Groq Whisper 실패, Google STT로 전환: %s", exc)
+    return transcribe_with_google(pcm16_bytes, sample_rate)
 
 
 class NativeVoiceRecorder:
@@ -512,17 +533,7 @@ class NativeVoiceRecorder:
 
         self.on_status("음성을 텍스트로 변환하는 중…")
         try:
-            text = ""
-            if self.groq_api_key:
-                wav_bytes = pcm_to_wav_bytes(pcm_bytes, sample_rate)
-                text = transcribe_with_groq_whisper(wav_bytes, self.groq_api_key)
-            else:
-                import speech_recognition as sr  # type: ignore
-
-                recognizer = sr.Recognizer()
-                audio = sr.AudioData(pcm_bytes, sample_rate, 2)
-                text = recognizer.recognize_google(audio, language="ko-KR")
-
+            text = transcribe_pcm(pcm_bytes, sample_rate, self.groq_api_key or "")
             cleaned = (text or "").strip()
             if cleaned:
                 self.on_transcript(cleaned)

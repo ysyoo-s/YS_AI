@@ -4,3 +4,4 @@ sounddevice>=0.5
 numpy>=1.26
 SpeechRecognition>=3.10
 edge-tts>=6.1.12
+psutil>=6.0
