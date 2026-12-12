@@ -2,6 +2,20 @@
 
 이 프로젝트의 주요 변경 사항을 기록합니다. 형식은 [Keep a Changelog](https://keepachangelog.com/ko/1.1.0/)를 따르고, 버전은 [Semantic Versioning](https://semver.org/lang/ko/)을 따릅니다.
 
+## [Unreleased]
+
+통합 업그레이드 계획안(`ys_ai_openjavis_unified_plan.md`) **PR 2 (연속 통화 · 원격 접속 · Qwen3-TTS)** 반영.
+
+### Added
+- **연속 통화 모드**: 웹 화면의 "연속 통화" 버튼을 켜면 호출어 없이 계속 대화하고, "대화 끝" / "통화 종료"라고 말하면 끝납니다. 켜진 상태는 저장하지 않습니다.
+- **원격 접속**: `local_app.py --host 0.0.0.0 --token <PIN>`. 토큰 없이 외부 주소로 열면 6자리 PIN을 만들어 터미널에 보여 줍니다. PIN을 5번 틀리면 1분 동안 잠깁니다.
+- **페르소나 API**: `GET/POST /api/persona`. 선택한 페르소나를 저장하고 `/api/judge`에 적용합니다.
+- **Qwen3-TTS 로컬 어댑터**: 음성 `qwen3`는 로컬 서버(`http://127.0.0.1:8090/tts`)를 먼저 쓰고, 실패하면 edge-tts, SAPI5 순서로 넘어갑니다.
+
+### Security
+- 웹 서버가 화면 파일(`index.html`, `src/`, `styles/`)만 내보냅니다. 소스로 실행할 때 `data/config.json`(API 키)과 `.git`까지 내려받을 수 있던 문제를 막았습니다.
+- 토큰 없이 실행한 서버는 이 PC의 주소로 온 요청만 받습니다. 터널로 들어온 요청은 거부합니다.
+
 ## [2.2.0] - 2026-12-12
 
 통합 업그레이드 계획안(`ys_ai_openjavis_unified_plan.md`) **PR 1 (백엔드 코어 + 완전 PC 제어)** 반영.

@@ -385,6 +385,23 @@ def classify_confirmation(transcript: str) -> Optional[str]:
     return None
 
 
+_CALL_END_RE = re.compile(
+    r"^(이제|그만|그럼)*(대화|통화)(모드)?(를|을|는)?(끝|종료|그만)"
+    r"(내|낼게|낼래|내자|내줘|하자|할게|할래|해|해줘|해주세요|합니다|이야|났어)?(요)?$"
+)
+
+
+def is_call_end_phrase(transcript: str, wake_words: Tuple[str, ...] = ()) -> bool:
+    """"대화 끝" / "자비스, 통화 종료해줘". The whole utterance must be the request, so
+    "통화 종료 버튼 눌러줘" or "대화 끝나면 알려줘" stay ordinary commands."""
+    compact = normalize_text(transcript).replace(" ", "")
+    for word in sorted((normalize_text(w).replace(" ", "") for w in wake_words), key=len, reverse=True):
+        if word and compact.startswith(word):
+            compact = compact[len(word):]
+            break
+    return bool(_CALL_END_RE.match(compact))
+
+
 class WakeWordStateMachine:
     """Manages assistant voice interaction states, cooldowns, and echo suppression."""
 
@@ -405,6 +422,9 @@ class WakeWordStateMachine:
         self._tts_ended_ts: float = -1e9
         self.pending_action: Optional[Dict[str, Any]] = None
         self._confirm_since_ts: float = 0.0
+        # Continuous conversation: no wake word needed until "대화 끝". Works with the wake
+        # word off too, and is never persisted (a restart must not reopen the microphone).
+        self.call_mode: bool = False
 
     def set_enabled(self, enabled: bool) -> None:
         """Toggle wake word listening ON/OFF (privacy control)."""
@@ -480,7 +500,7 @@ class WakeWordStateMachine:
         ts = now if now is not None else self._clock()
         text = (transcript or "").strip()
 
-        if not self.enabled:
+        if not self.enabled and not self.call_mode:
             return {"action": "ignored", "reason": "disabled", "state": self.state.value}
 
         if self.state == AssistantState.SPEAKING:
@@ -494,6 +514,15 @@ class WakeWordStateMachine:
         if not text:
             return {"action": "ignored", "reason": "empty", "state": self.state.value}
 
+        if (
+            self.call_mode
+            and self.state in (AssistantState.IDLE, AssistantState.LISTENING_COMMAND)
+            and is_call_end_phrase(text, self.config.wake_words)
+        ):
+            self.call_mode = False
+            self.state = AssistantState.IDLE
+            return {"action": "call_ended", "state": self.state.value}
+
         if self.state == AssistantState.LISTENING_COMMAND:
             self.state = AssistantState.PROCESSING
             return {
@@ -505,11 +534,14 @@ class WakeWordStateMachine:
         if self.state != AssistantState.IDLE:
             return {"action": "ignored", "reason": "busy", "state": self.state.value}
 
-        if (ts - self._last_trigger_ts) < self.config.cooldown_seconds:
+        if not self.call_mode and (ts - self._last_trigger_ts) < self.config.cooldown_seconds:
             return {"action": "ignored", "reason": "cooldown", "state": self.state.value}
 
         result = self.engine.detect_from_text(text)
         if not result.matched:
+            if self.call_mode:
+                self.state = AssistantState.PROCESSING
+                return {"action": "execute_command", "command": text, "state": self.state.value}
             return {"action": "ignored", "reason": "no_wake_word", "state": self.state.value}
 
         self._last_trigger_ts = ts

@@ -30,6 +30,9 @@ const state = {
   judging: false,
   speaking: false,
   wakeProcessing: false,
+  // Continuous call: every utterance is a command until "대화 끝". Never saved, so a
+  // reload always closes the microphone.
+  callMode: false,
   // Wake word (Phase 2) — settings live in the local backend (SQLite), so the
   // feature is only available when the page is served by local_app.py.
   wake: {
@@ -51,6 +54,8 @@ const WAKE_ENGINE_LABELS = {
 };
 
 const wakeIdleBadge = () => `호출어 대기 중 — "${state.wake.wakeWords[0] || '자비스'}"라고 불러 주세요`;
+const CALL_BADGE = '통화 중 — 호출어 없이 말씀하세요. "대화 끝"이라고 하면 종료합니다';
+const idleBadge = () => (state.callMode ? CALL_BADGE : wakeIdleBadge());
 const WAKE_PROMPT_BADGE = '호출 감지 — 명령을 말씀하세요';
 const WAKE_COMMAND_WINDOW_MS = 4500;
 const WAKE_RELISTEN_DELAY_MS = 400;
@@ -102,6 +107,7 @@ const el = {
   engineLabel: document.getElementById('engine-label'),
   toast: document.getElementById('toast'),
   wakeToggleBtn: document.getElementById('wake-toggle-btn'),
+  callToggleBtn: document.getElementById('call-toggle-btn'),
   wakeBadge: document.getElementById('wake-badge'),
   wakeSettings: document.getElementById('wake-settings'),
   wakeEnabledInput: document.getElementById('wake-enabled-input'),
@@ -422,6 +428,11 @@ function updateWakeUi() {
     el.wakeToggleBtn.textContent = state.wake.enabled ? '호출어 대기: 켜짐' : '호출어 대기: 꺼짐';
     el.wakeToggleBtn.setAttribute('aria-pressed', String(state.wake.enabled));
   }
+  if (el.callToggleBtn) {
+    el.callToggleBtn.hidden = !state.wake.available || !isSpeechRecognitionSupported();
+    el.callToggleBtn.textContent = state.callMode ? '연속 통화: 켜짐' : '연속 통화: 꺼짐';
+    el.callToggleBtn.setAttribute('aria-pressed', String(state.callMode));
+  }
   if (el.wakeSettings) {
     el.wakeSettings.disabled = !state.wake.available;
   }
@@ -431,7 +442,7 @@ function updateWakeUi() {
   if (el.wakeEngineStatus) {
     el.wakeEngineStatus.textContent = state.wake.available ? wakeEngineStatusText() : '';
   }
-  setWakeBadge(state.wake.available && state.wake.enabled ? wakeIdleBadge() : '');
+  setWakeBadge(state.wake.available && (state.wake.enabled || state.callMode) ? idleBadge() : '');
 }
 
 function fillWakeSettingsForm() {
@@ -455,8 +466,17 @@ function readWakeSettingsForm() {
   };
 }
 
+function setCallMode(on) {
+  state.callMode = on;
+  wakeLoopBlocked = false;
+  clearTimeout(wakePromptTimer);
+  updateWakeUi();
+  if (on) scheduleWakeListen(0);
+  else if (!state.wake.enabled) stopWakeLoop();
+}
+
 function wakeLoopActive() {
-  return state.wake.available && state.wake.enabled && !wakeLoopBlocked && Boolean(voice);
+  return state.wake.available && (state.wake.enabled || state.callMode) && !wakeLoopBlocked && Boolean(voice);
 }
 
 function scheduleWakeListen(delayMs = WAKE_RELISTEN_DELAY_MS) {
@@ -514,7 +534,11 @@ async function handleWakeTranscript(text) {
   state.wakeProcessing = true;
   let res;
   try {
-    res = await postJson('/api/wake-word/process', { transcript: text, speechStartedMsAgo });
+    res = await postJson('/api/wake-word/process', {
+      transcript: text,
+      speechStartedMsAgo,
+      callMode: state.callMode,
+    });
   } catch (err) {
     showToast(`호출어 처리 오류: ${err.message}`);
     state.wakeProcessing = false;
@@ -535,14 +559,20 @@ async function handleWakeTranscript(text) {
     setWakeBadge('');
     el.transcriptInput.value = command;
     await runJudgment(command); // re-arms the loop itself (after TTS if any)
-    if (wakeLoopActive()) setWakeBadge(wakeIdleBadge());
+    if (wakeLoopActive()) setWakeBadge(idleBadge());
+    return;
+  }
+  if (action === 'call_ended') {
+    setCallMode(false);
+    showToast('연속 통화를 종료했습니다.');
+    scheduleWakeListen(); // back to wake word standby, if that is on
     return;
   }
   if (action === 'prompt_command') {
     setWakeBadge(WAKE_PROMPT_BADGE, true);
     clearTimeout(wakePromptTimer);
     wakePromptTimer = setTimeout(() => {
-      if (wakeLoopActive()) setWakeBadge(wakeIdleBadge());
+      if (wakeLoopActive()) setWakeBadge(idleBadge());
     }, WAKE_COMMAND_WINDOW_MS);
   }
   // 'prompt_command' / 'ignored' -> listen again for the wake word or the command.
@@ -650,9 +680,10 @@ async function init() {
     },
     onFinal: (text) => {
       el.transcriptInput.value = text;
-      // Wake word OFF, or an explicit mic click: exactly the Phase 1 behaviour.
-      if (listenSource === 'wake' && wakeLoopActive()) {
-        handleWakeTranscript(text);
+      // An explicit mic click runs whatever was said. Background listening goes through the
+      // state machine, and is dropped if standby / the call was switched off mid-sentence.
+      if (listenSource === 'wake') {
+        if (wakeLoopActive()) handleWakeTranscript(text);
       } else {
         runJudgment(text);
       }
@@ -663,7 +694,9 @@ async function init() {
       if (el.jarvisOrb) el.jarvisOrb.classList.toggle('is-listening', listening && !standby);
       el.micBtn.setAttribute('aria-pressed', String(listening && !standby));
       if (listening && standby) {
-        el.micStatus.textContent = 'STANDBY… 호출어를 기다리고 있습니다';
+        el.micStatus.textContent = state.callMode
+          ? 'CALL… 듣고 있습니다'
+          : 'STANDBY… 호출어를 기다리고 있습니다';
       } else {
         el.micStatus.textContent = listening
           ? 'LISTENING… 말씀이 끝나면 자동으로 판단합니다'
@@ -676,9 +709,10 @@ async function init() {
     },
     onSessionEnd: ({ error }) => {
       if (error === 'not-allowed' || error === 'service-not-allowed' || error === 'start-failed') {
-        if (state.wake.enabled && !wakeLoopBlocked) {
+        if (wakeLoopActive()) {
+          if (state.callMode) setCallMode(false);
           wakeLoopBlocked = true;
-          showToast('마이크를 사용할 수 없어 호출어 대기를 멈췄습니다. 마이크 권한을 확인해 주세요.');
+          showToast('마이크를 사용할 수 없어 듣기를 멈췄습니다. 마이크 권한을 확인해 주세요.');
         }
         return;
       }
@@ -716,9 +750,16 @@ async function init() {
         showToast('호출어 대기를 켰습니다. "자비스"라고 불러 보세요.');
         scheduleWakeListen(0);
       } else {
-        stopWakeLoop();
+        if (!state.callMode) stopWakeLoop();
         showToast('호출어 대기를 껐습니다.');
       }
+    });
+  }
+
+  if (el.callToggleBtn) {
+    el.callToggleBtn.addEventListener('click', () => {
+      setCallMode(!state.callMode);
+      showToast(state.callMode ? '연속 통화를 시작했습니다.' : '연속 통화를 종료했습니다.');
     });
   }
 
@@ -784,7 +825,7 @@ async function init() {
       if (!(await saveWakeConfig(readWakeSettingsForm()))) return;
       wakeLoopBlocked = false;
       if (state.wake.enabled && !wasEnabled) scheduleWakeListen(0);
-      if (!state.wake.enabled && wasEnabled) stopWakeLoop();
+      if (!state.wake.enabled && wasEnabled && !state.callMode) stopWakeLoop();
     }
 
     state.engineMode = el.engineModeSelect.value;

@@ -100,6 +100,7 @@ from backend.hud_config import (
 )
 from backend.judgment_engine import describe_screen, judge_utterance, locate_on_screen
 from backend.native_voice import (
+    DEFAULT_QWEN3_TTS_URL,
     DEFAULT_TTS_VOICE,
     TTS_VOICE_LABELS,
     NativeVoiceRecorder,
@@ -2000,6 +2001,7 @@ class JarvisOverlayApp(QWidget):
             voice=resolve_tts_voice(self.config.get("ttsVoice")),
             on_start=self.signals.tts_started.emit,
             on_end=self.signals.tts_finished.emit,
+            qwen3_url=self.config.get("qwen3TtsUrl") or DEFAULT_QWEN3_TTS_URL,
         )
         return True
 
