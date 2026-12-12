@@ -26,6 +26,10 @@
 - **오프라인 엔진(선택):** `pip install openwakeword onnxruntime`을 설치하면 오프라인 ONNX 엔진을 쓸 수 있습니다. 설치하지 않았으면 기존 음성 인식 방식으로 자동 전환됩니다.
 - **설정 공유:** 웹 앱과 오버레이가 같은 호출어 설정(SQLite)을 씁니다. 한쪽에서 바꾸면 다른 쪽에도 반영됩니다.
 
+### 연속 통화 모드 (웹 화면)
+- "연속 통화"를 켜면 답변이 끝날 때마다 다시 듣습니다. 호출어는 필요 없습니다.
+- "대화 끝" 또는 "통화 종료"라고 말하거나 버튼을 다시 누르면 끝납니다.
+
 ### 실용 PC 명령
 | 명령 | 예시 |
 |---|---|
@@ -85,6 +89,22 @@ python3 local_app.py --window   # 네이티브 창 (pip install -r requirements-
 
 # 간편 실행 스크립트 — Windows: run_local.bat / macOS·Linux: ./run_local.sh
 ```
+
+### 스마트폰에서 원격 접속
+```bash
+python local_app.py --token <PIN>                  # 터널(Tailscale, cloudflared)로 접속할 때 (권장)
+python local_app.py --host 0.0.0.0 --token <PIN>   # 같은 Wi-Fi에서 http://<PC 주소>:4173 으로 접속할 때
+```
+
+- **터널 연결:** `tailscale serve 4173` 또는 `cloudflared tunnel --url http://127.0.0.1:4173`을 실행하고 표시된 `https://` 주소로 접속합니다.
+- **마이크:** 휴대폰 브라우저는 HTTPS에서만 마이크를 허용합니다. `http://` 주소로 접속하면 글자 입력만 쓸 수 있습니다.
+- **토큰:** 접속하면 토큰을 한 번 입력합니다. API는 `X-YS-Token` 헤더로도 부를 수 있습니다. 인터넷에 공개되는 주소라면 6자리보다 긴 토큰을 쓰세요.
+- **주의:** 토큰을 아는 사람은 기록을 보고 허용된 앱을 이 PC에서 실행할 수 있습니다. `http://`로 접속하면 토큰이 암호화되지 않으므로 믿을 수 있는 네트워크에서만 쓰세요.
+
+### 로컬 Qwen3-TTS 음성 (선택)
+- `POST /tts`에 `{"text", "lang"}`을 받아 WAV를 돌려주는 로컬 서버가 필요합니다. 기본 주소는 `http://127.0.0.1:8090/tts`입니다.
+- 오버레이의 `data/config.json`에서 `"ttsVoice": "qwen3"`으로 켭니다. 주소를 바꾸려면 `"qwen3TtsUrl"`을 추가합니다.
+- 서버가 꺼져 있으면 edge-tts, 시스템 음성 순서로 자동 전환합니다.
 
 ## 프로젝트 구조
 

@@ -1,7 +1,7 @@
 """Upgraded native microphone capture with adaptive noise-floor VAD,
 auto-gain normalization, silence trimming, device selection,
 free Korean STT (Google + optional Groq Whisper), and Korean TTS
-(edge-tts neural voices played via Windows MCI, falling back to SAPI5 offline).
+(optional local Qwen3-TTS server -> edge-tts neural voices -> SAPI5 offline).
 """
 
 from __future__ import annotations
@@ -58,9 +58,13 @@ def list_input_devices() -> list[dict[str, Any]]:
 TTS_VOICES: dict[str, str | None] = {
     "sunhi": "ko-KR-SunHiNeural",
     "injoon": "ko-KR-InJoonNeural",
+    "qwen3": "ko-KR-SunHiNeural",  # local Qwen3-TTS server; this edge voice is its fallback
     "system": None,
 }
-TTS_VOICE_LABELS = {"sunhi": "선희", "injoon": "인준", "system": "시스템"}
+TTS_VOICE_LABELS = {"sunhi": "선희", "injoon": "인준", "qwen3": "Qwen3", "system": "시스템"}
+DEFAULT_QWEN3_TTS_URL = "http://127.0.0.1:8090/tts"
+QWEN3_TTS_TIMEOUT_SECONDS = 30.0  # local model inference is slow on CPU
+QWEN3_RETRY_SECONDS = 60.0  # a server that is off costs ~2s per attempt on Windows: don't retry every reply
 DEFAULT_TTS_VOICE = "sunhi"
 NEURAL_TTS_TIMEOUT_SECONDS = 6.0
 TTS_TEMP_PREFIX = "ys_ai_tts_"
@@ -70,6 +74,7 @@ _RATE_PATTERN = re.compile(r"^[+-]\d{1,3}%$")
 _logger = logging.getLogger("ys_ai.voice")
 _mci_lock = threading.Lock()  # one MCI playback at a time (aliases are process-global)
 _stop_event = threading.Event()  # set by stop_speaking(), cleared when the next reply starts
+_qwen3_retry_at = 0.0  # time.monotonic() before which the Qwen3-TTS server is skipped
 _playback: dict[str, Any] = {"alias": None, "send": None, "proc": None}  # what stop_speaking() can cut
 
 
@@ -90,11 +95,11 @@ def _safe_rate(rate: Any) -> str:
 
 
 def cleanup_stale_tts_files(max_age_seconds: float = _STALE_TTS_SECONDS, now: float | None = None) -> int:
-    """Remove leftover TTS mp3 files (e.g. after a crash mid-playback). Returns the count."""
+    """Remove leftover TTS audio files (e.g. after a crash mid-playback). Returns the count."""
     removed = 0
     current = time.time() if now is None else now
     try:
-        for path in Path(tempfile.gettempdir()).glob(f"{TTS_TEMP_PREFIX}*.mp3"):
+        for path in Path(tempfile.gettempdir()).glob(f"{TTS_TEMP_PREFIX}*"):
             try:
                 if current - path.stat().st_mtime >= max_age_seconds:
                     path.unlink()
@@ -138,6 +143,44 @@ def synthesize_neural_mp3(
     return None
 
 
+def synthesize_qwen3_wav(
+    text: str,
+    url: str = DEFAULT_QWEN3_TTS_URL,
+    timeout: float = QWEN3_TTS_TIMEOUT_SECONDS,
+    *,
+    urlopen: Any = None,
+) -> str | None:
+    """POST {"text", "lang"} to a local Qwen3-TTS server that answers with raw WAV bytes.
+
+    Returns a temp .wav path the caller owns, or None on any failure (server off, bad answer).
+    """
+    if not str(url).lower().startswith(("http://", "https://")):  # urllib would also open file://
+        _logger.warning("Qwen3-TTS 주소가 올바르지 않아 edge-tts로 전환합니다.")
+        return None
+    global _qwen3_retry_at
+    if time.monotonic() < _qwen3_retry_at:
+        return None
+    try:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps({"text": text, "lang": "ko"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with (urlopen or urllib.request.urlopen)(req, timeout=timeout) as resp:
+            audio = resp.read()
+        if audio[:4] != b"RIFF":
+            raise ValueError("WAV 응답이 아닙니다")
+        fd, path = tempfile.mkstemp(prefix=TTS_TEMP_PREFIX, suffix=".wav")
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(audio)
+        return path
+    except Exception as exc:
+        _qwen3_retry_at = time.monotonic() + QWEN3_RETRY_SECONDS
+        _logger.info("Qwen3-TTS 합성 실패, edge-tts로 전환: %s", exc)
+        return None
+
+
 def _remove_quietly(path: str | None) -> None:
     if not path:
         return
@@ -148,7 +191,7 @@ def _remove_quietly(path: str | None) -> None:
 
 
 def play_mp3_blocking(path: str, *, platform_name: str | None = None, mci: Any = None) -> bool:
-    """Play an mp3 to completion without any console window. Returns False if it could not."""
+    """Play an mp3 / wav to completion without any console window. Returns False if it could not."""
     system = platform_name or platform.system()
     if system == "Windows":
         try:
@@ -243,8 +286,12 @@ def speak_text_blocking(
     synthesize: Callable[..., str | None] = synthesize_neural_mp3,
     play: Callable[[str], bool] = play_mp3_blocking,
     speak_system: Callable[[str], None] = speak_with_system_voice,
+    qwen3_url: str = DEFAULT_QWEN3_TTS_URL,
+    synthesize_qwen3: Callable[..., str | None] = synthesize_qwen3_wav,
 ) -> str:
-    """Speak ``text`` on the calling thread. Returns the engine used: neural, system or none.
+    """Speak ``text`` on the calling thread.
+
+    Returns the engine used: qwen3, neural, system, stopped or none.
 
     ``on_start`` runs before synthesis (the echo guard covers the whole utterance) and
     ``on_end`` always runs in ``finally``, whatever fails. The temp mp3 is always deleted.
@@ -261,15 +308,22 @@ def speak_text_blocking(
     used = "none"
     path: str | None = None
     try:
-        voice_name = TTS_VOICES[resolve_tts_voice(voice)]
+        key = resolve_tts_voice(voice)
+        voice_name = TTS_VOICES[key]
         if voice_name:
             cleanup_stale_tts_files()
+        if key == "qwen3":
+            path = synthesize_qwen3(cleaned, qwen3_url)
+            if path and play(path):
+                used = "qwen3"
+        if voice_name and used == "none" and not _stop_event.is_set():
+            _remove_quietly(path)
             path = synthesize(cleaned, voice_name, rate)
             if path and play(path):
                 used = "neural"
         if _stop_event.is_set():
             used = "stopped"
-        elif used != "neural":
+        elif used == "none":
             speak_system(cleaned)
             used = "system"
     except Exception as exc:
@@ -290,6 +344,7 @@ def speak_text_async(
     rate: str = "+0%",
     on_start: Callable[[], None] | None = None,
     on_end: Callable[[], None] | None = None,
+    qwen3_url: str = DEFAULT_QWEN3_TTS_URL,
 ) -> threading.Thread | None:
     """Speak Korean text on a daemon thread (neural voice, falling back to the system voice).
 
@@ -301,6 +356,7 @@ def speak_text_async(
     worker = threading.Thread(
         target=speak_text_blocking,
         args=(text, voice, rate, on_start, on_end),
+        kwargs={"qwen3_url": qwen3_url},
         daemon=True,
     )
     worker.start()
