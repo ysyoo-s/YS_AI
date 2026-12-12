@@ -2,6 +2,11 @@
 
 이 프로젝트의 주요 변경 사항을 기록합니다. 형식은 [Keep a Changelog](https://keepachangelog.com/ko/1.1.0/)를 따르고, 버전은 [Semantic Versioning](https://semver.org/lang/ko/)을 따릅니다.
 
+## [Unreleased]
+
+### Fixed
+- 화면 인식이 Gemini 무료 한도(HTTP 429)에 걸리면 `gemini-3.5-flash-lite`, 로컬 Ollama 순서로 전환합니다. 모두 실패하면 영문 오류 대신 한국어 안내를 보여 줍니다.
+
 ## [2.3.0] - 2026-12-12
 
 통합 업그레이드 계획안(`ys_ai_openjavis_unified_plan.md`) **PR 2 (연속 통화 · 원격 접속 · Qwen3-TTS)** 와 **PR 3 (시네마틱 UI)** 반영.
