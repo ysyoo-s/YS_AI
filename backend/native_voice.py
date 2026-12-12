@@ -622,7 +622,7 @@ class NativeVoiceRecorder:
         all_samples = np.concatenate(captured_blocks).tolist()
         pcm_bytes = normalize_and_trim_pcm(all_samples, sample_rate, noise_floor=noise_floor)
         if len(pcm_bytes) < int(sample_rate * 0.2) * 2:
-            self.on_error("목소리가 너무 짧거나 작습니다. 마이크 가까이에서 다시 말씀해 주세요.")
+            self.on_error("잘 안 들렸어요. 다시 말씀해 주세요.")
             self.on_done()
             return
 
@@ -633,7 +633,7 @@ class NativeVoiceRecorder:
             if cleaned:
                 self.on_transcript(cleaned)
             else:
-                self.on_error("음성을 인식하지 못했습니다. 설정에서 마이크를 확인하거나 다시 말씀해 주세요.")
+                self.on_error("잘 못 들었어요. 다시 말씀해 주세요.")
         except Exception as exc:
             self.on_error(f"음성 인식 실패: {exc}")
         finally:

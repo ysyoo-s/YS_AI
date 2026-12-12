@@ -234,7 +234,7 @@ export function judgeLocally(transcript, baseDate = new Date()) {
   const replyText =
     actions.length > 0
       ? `${actions.map((a) => a.title).join(', ')} 작업을 준비했습니다. 아래 카드에서 확인 후 실행해 주세요.`
-      : "죄송해요, 방금 말씀하신 내용을 정확히 이해하지 못했어요. '유튜브 켜줘', '10분 타이머'처럼 말씀해 주시면 바로 도와드릴게요.";
+      : '죄송해요, 다시 말씀해 주세요.';
 
   return {
     engine: 'local',
