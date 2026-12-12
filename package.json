@@ -1,6 +1,6 @@
 {
   "name": "voice-ai-assistant",
-  "version": "1.0.0",
+  "version": "2.3.0",
   "description": "말하는 음성을 듣고 의도와 내용을 판단해 로컬 파일·무료 플러그인 액션을 제안·실행하는 로컬 AI 음성 비서",
   "type": "module",
   "scripts": {
