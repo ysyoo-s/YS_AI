@@ -32,11 +32,13 @@ from PySide6.QtCore import (
     QPropertyAnimation,
     QRectF,
     Qt,
+    QThread,
     QTimer,
     Signal,
 )
 from PySide6.QtGui import (
     QAction,
+    QActionGroup,
     QColor,
     QCursor,
     QGuiApplication,
@@ -74,6 +76,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from backend import APP_VERSION
 from backend.app_logging import get_logger, log_file_path, setup_app_logger
 from backend.desktop_actions import (
     DESKTOP_ACTION_TYPES,
@@ -111,6 +114,7 @@ from backend.native_voice import (
     stop_speaking,
 )
 from backend.pc_control import get_foreground_window, is_safe as is_safe_pc_command, run_pc_command
+from backend.personas import DEFAULT_PERSONA, PERSONA_SETTING_KEY, PERSONAS, resolve_persona
 from backend.startup import (
     is_elevated_startup_enabled,
     is_startup_enabled,
@@ -125,6 +129,7 @@ from backend.wake_word import (
     LEGACY_CONFIG_WAKE_KEYS,
     WAKE_WORD_SETTING_KEY,
     default_wake_settings,
+    is_call_end_phrase,
     is_openwakeword_available,
     load_shared_wake_settings,
     normalize_wake_settings,
@@ -133,7 +138,6 @@ from backend.wake_word import (
     wake_settings_to_config,
 )
 
-APP_VERSION = "1.0.0"
 logger = get_logger("ys_ai.overlay")
 
 
@@ -142,6 +146,7 @@ def startup_supported() -> bool:
 
 
 WAKE_PROMPT_TEXT = "네, 말씀하세요..."
+CALL_IDLE_TEXT = "통화 중 — 호출어 없이 말씀하세요. \"대화 끝\"이라고 하면 종료합니다"
 WAKE_TIMEOUT_POLL_MS = 500
 WAKE_RELISTEN_DELAY_MS = 350
 WAKE_SETTINGS_SYNC_MS = 2000  # pick up wake word changes made in the web UI (shared SQLite)
@@ -161,6 +166,9 @@ THEME_COLORS: dict[str, tuple[str, str]] = {
 STATE_LABELS = {"standby": "대기", "listening": "청취", "analyzing": "분석", "speaking": "응답"}
 SPECTRUM_BANDS = 20
 DRAWER_FADE_MS = 220
+ISLAND_VISIBLE_MS = 4000
+ISLAND_FADE_MS = 350
+ISLAND_MAX_WIDTH = 720
 # Browser-only / read-only / allowlisted app commands that run as soon as they are judged.
 SAFE_AUTO_ACTION_TYPES = ("web_open", "web_search", "query_history", "app_launch")
 # Screen vision: describe is read-only and runs at once; a click always asks first.
@@ -169,6 +177,7 @@ VISION_MAX_WIDTH = 1600  # downscale before upload; Gemini's 0..1000 coordinates
 TTS_VOICE_CHOICES = (
     ("sunhi", "선희 — 자연스럽고 또렷한 여성 음성 (기본)"),
     ("injoon", "인준 — 차분하고 신뢰감 있는 남성 음성"),
+    ("qwen3", "Qwen3-TTS 로컬 서버 (꺼져 있으면 선희 음성)"),
     ("system", "시스템 기본 음성 (완전 오프라인)"),
 )
 
@@ -354,6 +363,7 @@ MOD_CONTROL = 0x0002
 MOD_NOREPEAT = 0x4000
 VK_SPACE = 0x20
 VK_W = 0x57
+VK_J = 0x4A
 
 HOTKEY_LISTEN = 1  # Ctrl+Alt+Space: start/stop voice capture
 HOTKEY_WAKE = 2  # Ctrl+Alt+W: wake word standby ON/OFF
@@ -361,14 +371,16 @@ GLOBAL_HOTKEYS = (
     (HOTKEY_LISTEN, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE, "Ctrl+Alt+Space"),
     (HOTKEY_WAKE, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_W, "Ctrl+Alt+W"),
 )
+# Tried when another program already owns the first choice.
+HOTKEY_FALLBACKS = {HOTKEY_LISTEN: (VK_J, "Ctrl+Alt+J")}
 
 
 class GlobalHotkeyManager(QAbstractNativeEventFilter):
     """System-wide hotkeys without extra packages.
 
     On non-Windows platforms (e.g. the Ubuntu CI) everything is a silent no-op.
-    A hotkey already taken by another app is skipped and reported in ``failed``;
-    it never raises.
+    A hotkey already taken by another app moves to its HOTKEY_FALLBACKS key; if that is
+    taken too it is reported in ``failed``. It never raises.
     """
 
     def __init__(self, on_hotkey, user32: Any = None, platform: str | None = None):
@@ -376,6 +388,7 @@ class GlobalHotkeyManager(QAbstractNativeEventFilter):
         self.on_hotkey = on_hotkey
         self.registered: list[int] = []
         self.failed: list[str] = []
+        self.labels = {hotkey_id: label for hotkey_id, _mods, _vk, label in GLOBAL_HOTKEYS}
         self.enabled = (platform or sys.platform) == "win32"
         self._user32 = user32
         if self.enabled and self._user32 is None:
@@ -390,12 +403,18 @@ class GlobalHotkeyManager(QAbstractNativeEventFilter):
         if not self.enabled:
             return []
         for hotkey_id, modifiers, vk, label in GLOBAL_HOTKEYS:
-            try:
-                ok = bool(self._user32.RegisterHotKey(None, hotkey_id, modifiers, vk))
-            except Exception:
-                ok = False
-            if ok:
-                self.registered.append(hotkey_id)
+            choices = [(vk, label)]
+            if hotkey_id in HOTKEY_FALLBACKS:
+                choices.append(HOTKEY_FALLBACKS[hotkey_id])
+            for choice_vk, choice_label in choices:
+                try:
+                    ok = bool(self._user32.RegisterHotKey(None, hotkey_id, modifiers, choice_vk))
+                except Exception:
+                    ok = False
+                if ok:
+                    self.registered.append(hotkey_id)
+                    self.labels[hotkey_id] = choice_label
+                    break
             else:
                 self.failed.append(label)
         return self.failed
@@ -457,7 +476,7 @@ def build_overlay_wake_machine(
 
 class SettingsDialog(QDialog):
     def __init__(self, config: dict[str, Any], parent: QWidget | None = None,
-                 hud: dict[str, Any] | None = None):
+                 hud: dict[str, Any] | None = None, persona: str = DEFAULT_PERSONA, call_mode: bool = False):
         super().__init__(parent)
         self.hud = load_hud_config(hud)
         self.setWindowTitle("YS AI 설정")
@@ -512,8 +531,30 @@ class SettingsDialog(QDialog):
         layout = QVBoxLayout(general)
         layout.setContentsMargins(0, 10, 0, 0)
         layout.setSpacing(10)
-        self.tabs.addTab(general, "일반")
+        scroll = QScrollArea()  # the list is taller than a small or 125%-scaled screen
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setStyleSheet(
+            "QScrollArea { background: transparent; } "
+            "QScrollBar:vertical { background: transparent; width: 8px; } "
+            "QScrollBar::handle:vertical { background: #334155; border-radius: 4px; min-height: 30px; } "
+            "QScrollBar::add-line, QScrollBar::sub-line { height: 0; } "
+            "QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }"
+        )
+        general.setObjectName("generalTab")
+        general.setStyleSheet("#generalTab { background: transparent; }")
+        scroll.setWidget(general)
+        self.tabs.addTab(scroll, "일반")
         self.tabs.addTab(self._build_hud_tab(), "HUD 꾸미기")
+
+        layout.addWidget(QLabel("페르소나 (고르면 목소리와 HUD 테마도 함께 바뀝니다)"))
+        self.persona_combo = QComboBox()
+        for key, item in PERSONAS.items():
+            self.persona_combo.addItem(item["label"], key)
+        self.persona_combo.setCurrentIndex(self.persona_combo.findData(resolve_persona(persona)))
+        self.persona_combo.currentIndexChanged.connect(self._on_persona_changed)
+        layout.addWidget(self.persona_combo)
 
         layout.addWidget(QLabel("마이크 입력 장치 (음성인식이 안 될 때 변경해 보세요)"))
         self.mic_combo = QComboBox()
@@ -558,6 +599,11 @@ class SettingsDialog(QDialog):
         self.wake_check.setStyleSheet("QCheckBox { color: #e2e8f0; font-size: 12px; padding-top: 6px; }")
         self.wake_check.setChecked(bool(config.get("wakeWordEnabled", False)))
         layout.addWidget(self.wake_check)
+
+        self.call_check = QCheckBox("연속 통화 모드 (호출어 없이 계속 대화 · 앱을 끄면 꺼집니다)")
+        self.call_check.setStyleSheet("QCheckBox { color: #e2e8f0; font-size: 12px; padding-top: 6px; }")
+        self.call_check.setChecked(call_mode)
+        layout.addWidget(self.call_check)
 
         layout.addWidget(QLabel("호출어 목록 (쉼표로 구분 · 2글자 이상)"))
         words = config.get("wakeWords") or default_wake_settings()["wakeWords"]
@@ -609,10 +655,17 @@ class SettingsDialog(QDialog):
             self.voice_combo.setCurrentIndex(voice_idx)
         layout.addWidget(self.voice_combo)
 
+        layout.addWidget(QLabel("Qwen3-TTS 서버 주소 (Qwen3 음성 선택 시)"))
+        self.qwen3_url_input = QLineEdit(config.get("qwen3TtsUrl") or "")
+        self.qwen3_url_input.setPlaceholderText(DEFAULT_QWEN3_TTS_URL)
+        layout.addWidget(self.qwen3_url_input)
+
         self.auto_exec_check = QCheckBox("안전한 명령 바로 실행 (사이트 열기 · 웹 검색 · 내 기록 조회)")
         self.auto_exec_check.setStyleSheet("QCheckBox { color: #e2e8f0; font-size: 12px; padding-top: 6px; }")
         self.auto_exec_check.setChecked(bool(config.get("autoExecuteSafeCommands", True)))
         layout.addWidget(self.auto_exec_check)
+        layout.setContentsMargins(0, 10, 10, 0)  # room for the scroll bar
+        scroll.setMinimumWidth(general.minimumSizeHint().width() + 10)
 
         btn_row = QHBoxLayout()
         btn_row.setContentsMargins(0, 8, 0, 0)
@@ -711,6 +764,13 @@ class SettingsDialog(QDialog):
         self._refresh_preview()
         return tab
 
+    def _on_persona_changed(self) -> None:
+        """Preselect the persona's voice and theme; both stay editable before saving."""
+        persona = PERSONAS[self.persona_combo.currentData()]
+        self.voice_combo.setCurrentIndex(self.voice_combo.findData(persona["voice"]))
+        self.preset_combo.setCurrentIndex(self.preset_combo.findData(persona["themePreset"]))
+        self._on_preset_changed()  # also when the preset is the same but its colours were edited
+
     def _on_preset_changed(self) -> None:
         preset = THEME_PRESETS[self.preset_combo.currentData()]
         self.theme_values = {k: preset[k] for k in self.theme_values}
@@ -778,6 +838,7 @@ class SettingsDialog(QDialog):
             "ollamaModel": self.ollama_input.text().strip() or "gemma3",
             "geminiApiKey": self.gemini_input.text().strip(),
             "ttsVoice": resolve_tts_voice(self.voice_combo.currentData()),
+            "qwen3TtsUrl": self.qwen3_url_input.text().strip(),
             "autoExecuteSafeCommands": self.auto_exec_check.isChecked(),
             "wakeWordEnabled": settings["enabled"],
             "wakeWords": settings["wakeWords"],
@@ -1200,7 +1261,10 @@ class SleekGlassDrawer(QWidget):
         self._pill(self.state_pill, f"● {STATE_LABELS[self.visual_state]}", c1)
         self.spectrum.set_state(self.visual_state)
 
-    def set_wake_pill(self, enabled: bool) -> None:
+    def set_wake_pill(self, enabled: bool, call_mode: bool = False) -> None:
+        if call_mode:
+            self._pill(self.wake_pill, "통화 중", QColor("#F472B6"))
+            return
         self._pill(self.wake_pill, "호출어 ON" if enabled else "호출어 OFF", QColor("#34D399"), enabled)
 
     def set_voice_pill(self, voice: str) -> None:
@@ -1382,6 +1446,64 @@ class SleekGlassDrawer(QWidget):
         self.adjustSize()
 
 
+class DynamicIslandBar(QWidget):
+    """One-line caption at the top centre of the screen: what was heard, the reply, the result.
+
+    Click-through and never focused, so it cannot get in the way of the app underneath.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowFlags(
+            Qt.FramelessWindowHint
+            | Qt.WindowStaysOnTopHint
+            | Qt.Tool
+            | Qt.WindowTransparentForInput
+            | Qt.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.label = QLabel(self)  # a child: Qt skips stylesheet backgrounds on translucent windows
+        self.label.setTextFormat(Qt.PlainText)  # heard text and replies are never markup
+        self.label.setAlignment(Qt.AlignCenter)
+        self._fade = QPropertyAnimation(self, b"windowOpacity", self)
+        self._fade.setDuration(ISLAND_FADE_MS)
+        self._fade.setStartValue(1.0)
+        self._fade.setEndValue(0.0)
+        self._fade.finished.connect(self.hide)
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(ISLAND_VISIBLE_MS)
+        self._timer.timeout.connect(self._fade.start)
+
+    def apply_theme(self, theme: dict[str, Any]) -> None:
+        css = theme_css(theme)
+        self.label.setStyleSheet(
+            f"QLabel {{ background: {css['bg_top']}; color: {css['text']}; "
+            f"border: 1px solid {css['accent_line']}; border-radius: 20px; padding: 0 22px; "
+            "font-family: 'Malgun Gothic', 'Segoe UI', sans-serif; font-size: 14px; font-weight: 600; }"
+        )
+
+    def show_text(self, text: str) -> None:
+        line = " ".join((text or "").split())
+        screen = QGuiApplication.primaryScreen()
+        if not line or screen is None:
+            return
+        self._fade.stop()
+        self.label.ensurePolished()  # font metrics must come from the stylesheet font
+        metrics = self.label.fontMetrics()
+        geo = screen.availableGeometry()
+        room = min(ISLAND_MAX_WIDTH, geo.width() - 40) - 48
+        line = metrics.elidedText(line, Qt.ElideRight, room)
+        self.label.setText(line)
+        self.setFixedSize(metrics.horizontalAdvance(line) + 48, 40)
+        self.label.resize(self.size())
+        self.move(geo.center().x() - self.width() // 2, geo.top() + 10)
+        self.setWindowOpacity(1.0)
+        self.show()
+        self._timer.start()
+
+
 class JarvisOverlayApp(QWidget):
     """Sleek floating translucent luminous fluid orb over the Windows desktop."""
 
@@ -1415,16 +1537,12 @@ class JarvisOverlayApp(QWidget):
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setFixedSize(self.ORB_SIZE, self.ORB_SIZE)
         self.setCursor(QCursor(Qt.OpenHandCursor))
-        self.setToolTip(
-            "클릭: 음성 인식 · 더블클릭: 패널 열기/접기 · 드래그: 이동 · 우클릭: 메뉴\n"
-            "Ctrl+Alt+Space: 즉시 음성 인식 · Ctrl+Alt+W: 호출어 대기 켜기/끄기"
-        )
-
         try:
             self.hud = load_hud_config(self.storage.get_hud_profile())
         except Exception:  # unreadable DB: keep the default look for this session
             self.hud = default_hud_config()
         self.drawer = SleekGlassDrawer(expense_provider=lambda: self.storage.summarize_expenses("today"))
+        self.island = DynamicIslandBar()
         self._apply_hud()
         self.drawer.command_submitted.connect(self.run_judgment)
         self.drawer.mic_toggled.connect(self.toggle_listening)
@@ -1487,6 +1605,14 @@ class JarvisOverlayApp(QWidget):
         if self.hotkeys.enabled:
             app.installNativeEventFilter(self.hotkeys)
             app.aboutToQuit.connect(self.hotkeys.unregister_all)
+        listen_key = self.hotkeys.labels[HOTKEY_LISTEN]
+        self.setToolTip(
+            "클릭: 음성 인식 · 더블클릭: 패널 열기/접기 · 드래그: 이동 · 우클릭: 메뉴\n"
+            f"{listen_key}: 즉시 음성 인식 · Ctrl+Alt+W: 호출어 대기 켜기/끄기"
+        )
+        if listen_key != GLOBAL_HOTKEYS[0][3]:
+            logger.info("음성 인식 단축키를 %s로 바꿔 등록했습니다.", listen_key)
+            self.drawer.set_status(f"{GLOBAL_HOTKEYS[0][3]}를 다른 프로그램이 써서 {listen_key}로 음성 인식을 시작합니다.")
         if failed:
             logger.warning("글로벌 단축키 등록 실패(다른 프로그램이 사용 중): %s", ", ".join(failed))
             self.drawer.set_status(
@@ -1528,8 +1654,7 @@ class JarvisOverlayApp(QWidget):
             self.drawer.set_status(self._wake_idle_text())
             self._schedule_wake_listen()
         elif not self._wake_enabled() and was_enabled:
-            if self.recorder.is_recording and self._listen_source in ("wake", "command"):
-                self.recorder.stop()
+            self._stop_background_capture()
             self.drawer.set_status("호출어 대기를 껐습니다. (웹 설정에서 변경됨)")
         elif self._wake_enabled():
             self._schedule_wake_listen()
@@ -1541,12 +1666,83 @@ class JarvisOverlayApp(QWidget):
     def _rebuild_wake_machine(self) -> None:
         """Apply new settings: fresh state machine, offline listener restarted if needed."""
         self._stop_offline_listener()
+        call_mode = self.wake_sm.call_mode
         self.wake_sm = self._build_wake_machine()
+        self.wake_sm.call_mode = call_mode  # a settings change must not hang up the call
         self._wake_error_streak = 0
         self._wake_resume_at = 0.0
 
     def _wake_enabled(self) -> bool:
         return bool(self.config.get("wakeWordEnabled", False))
+
+    def _standby_active(self) -> bool:
+        """The background listening loop runs for the wake word or for a continuous call."""
+        return self._wake_enabled() or self.wake_sm.call_mode
+
+    def _stop_background_capture(self) -> None:
+        if not self._standby_active() and self.recorder.is_recording and self._listen_source in ("wake", "command"):
+            self.recorder.stop()
+
+    def _set_call_mode(self, enabled: bool) -> None:
+        """Continuous call on/off. Never saved: a restart must not reopen the microphone."""
+        self.wake_sm.call_mode = enabled
+        self._update_wake_tray_text()
+        if enabled:
+            self._note_wake_success()  # start now even if the wake loop was backing off
+            self._report(CALL_IDLE_TEXT)
+        else:
+            self._stop_background_capture()
+            self._report("연속 통화를 종료했습니다.")
+        self._schedule_wake_listen()
+
+    def _toggle_call_mode(self) -> None:
+        self._set_call_mode(not self.wake_sm.call_mode)
+
+    def _call_menu_text(self) -> str:
+        return "연속 통화 모드: 켜짐" if self.wake_sm.call_mode else "연속 통화 모드: 꺼짐"
+
+    def _report(self, message: str) -> None:
+        """Panel status plus the caption bar, for results worth seeing with the panel closed."""
+        self.drawer.set_status(message)
+        self.island.show_text(message)
+
+    # --- persona ---------------------------------------------------------------
+
+    def _persona(self) -> str:
+        try:
+            return resolve_persona(self.storage.get_setting(PERSONA_SETTING_KEY))
+        except Exception:  # unreadable DB
+            return DEFAULT_PERSONA
+
+    def _set_persona(self, key: str) -> None:
+        """Switch tone, voice and HUD theme together."""
+        persona = PERSONAS[key]
+        self.storage.set_setting(PERSONA_SETTING_KEY, key)
+        self.config["ttsVoice"] = persona["voice"]
+        save_config(self.config, self.storage)
+        self.hud = validate_hud_config({**self.hud, "theme": {"preset": persona["themePreset"]}})
+        self.storage.save_hud_profile(self.hud)
+        self._apply_hud()
+        self.drawer.set_voice_pill(persona["voice"])
+        self._report(f"페르소나: {persona['label']}")
+
+    def _add_persona_menu(self, menu: QMenu) -> QMenu:
+        sub = menu.addMenu("페르소나")
+        group = QActionGroup(sub)
+        for key, persona in PERSONAS.items():
+            action = sub.addAction(persona["label"])
+            action.setCheckable(True)
+            action.setData(key)
+            group.addAction(action)
+            action.triggered.connect(lambda _=False, k=key: self._set_persona(k))
+
+        def _sync() -> None:  # it may have been changed in settings or the web app
+            current = self._persona()
+            for action in group.actions():
+                action.setChecked(action.data() == current)
+
+        sub.aboutToShow.connect(_sync)
+        return sub
 
     def _uses_offline_engine(self) -> bool:
         return getattr(self.wake_sm, "engine_name", "transcript") == "openwakeword"
@@ -1560,8 +1756,7 @@ class JarvisOverlayApp(QWidget):
             self.drawer.set_status(self._wake_idle_text())
             self._schedule_wake_listen()
         else:
-            if self.recorder.is_recording and self._listen_source in ("wake", "command"):
-                self.recorder.stop()
+            self._stop_background_capture()
             self.drawer.set_status("호출어 대기를 껐습니다. 오브를 클릭해 말씀하세요.")
 
     # --- offline (openWakeWord) listener -------------------------------------
@@ -1614,6 +1809,8 @@ class JarvisOverlayApp(QWidget):
         self._set_wake_enabled(not self._wake_enabled())
 
     def _wake_idle_text(self) -> str:
+        if self.wake_sm.call_mode:
+            return CALL_IDLE_TEXT
         words = self.config.get("wakeWords") or default_wake_settings()["wakeWords"]
         return f"호출어 대기 중 — \"{words[0]}\"라고 불러 주세요"
 
@@ -1624,15 +1821,18 @@ class JarvisOverlayApp(QWidget):
         action = getattr(self, "a_wake_tray", None)
         if action is not None:
             action.setText(self._wake_menu_text())
-        self.drawer.set_wake_pill(self._wake_enabled())
+        action = getattr(self, "a_call_tray", None)
+        if action is not None:
+            action.setText(self._call_menu_text())
+        self.drawer.set_wake_pill(self._wake_enabled(), self.wake_sm.call_mode)
 
     def _schedule_wake_listen(self, delay_ms: int = WAKE_RELISTEN_DELAY_MS) -> None:
-        if self._wake_enabled():
+        if self._standby_active():
             QTimer.singleShot(delay_ms, self._start_wake_listen)
 
     def _start_wake_listen(self) -> None:
         """(Re)arm wake word listening while idle (offline listener or STT standby loop)."""
-        if not self._wake_enabled() or self.recorder.is_recording:
+        if not self._standby_active() or self.recorder.is_recording:
             return
         if self.mode != "standby" or self.wake_sm.state in (
             AssistantState.SPEAKING,
@@ -1643,14 +1843,16 @@ class JarvisOverlayApp(QWidget):
         if remaining > 0:  # error backoff in effect
             QTimer.singleShot(int(remaining * 1000) + 10, self._start_wake_listen)
             return
-        if self._uses_offline_engine():
+        call_mode = self.wake_sm.call_mode
+        if self._uses_offline_engine() and not call_mode:
             self._listen_source = "wake"
             self._ensure_offline_listener()
             return
+        self._pause_offline_listener()  # during a call the recorder owns the microphone
         self._listen_source = "wake"
         self._wake_capture_started = time.monotonic()
         self.recorder = self._build_recorder()
-        self.mode = "wake"
+        self.mode = "listening" if call_mode else "wake"  # a call visibly listens
         self.recorder.start()
 
     def _note_wake_success(self) -> None:
@@ -1678,7 +1880,7 @@ class JarvisOverlayApp(QWidget):
 
     def _check_wake_timeout(self) -> None:
         self._remember_external_window()
-        if not self._wake_enabled():
+        if not self._standby_active():
             return
         if self.recorder.is_recording and self._listen_source in ("wake", "command", "confirm"):
             # A capture is in progress: STT latency must not eat the 4s command window.
@@ -1696,6 +1898,8 @@ class JarvisOverlayApp(QWidget):
             self.run_judgment(command)
         elif action == "prompt_command":
             self._show_wake_prompt()
+        elif action == "call_ended":
+            self._set_call_mode(False)
         # "ignored" -> stay quietly in standby; the loop re-arms on recording_done.
 
     def _show_wake_prompt(self) -> None:
@@ -1737,6 +1941,7 @@ class JarvisOverlayApp(QWidget):
         self._wake_capture_started = time.monotonic()
         self.recorder = self._build_recorder()
         self.mode = "listening"
+        self._report("'네' 또는 '취소'라고 말씀해 주세요…")
         self.drawer.set_status("'네' 또는 '취소'라고 말씀해 주세요…", is_listening=True)
         self.recorder.start()
 
@@ -1772,6 +1977,9 @@ class JarvisOverlayApp(QWidget):
         """Grab the screen now, ask Gemini on a worker thread, answer in _on_vision_ready."""
         payload = action.get("payload") or {}
         api_key = (self.config.get("geminiApiKey") or "").strip()
+        if self.island.isVisible():  # the caption repeats the request: keep it out of the picture
+            self.island.hide()
+            QThread.msleep(50)  # let the desktop repaint without it
         image = self._grab_screen_jpeg() if api_key else None
         if image is None:
             message = (
@@ -1878,6 +2086,8 @@ class JarvisOverlayApp(QWidget):
         a_cfg.triggered.connect(self.open_settings)
         self.a_wake_tray = QAction(self._wake_menu_text(), self)
         self.a_wake_tray.triggered.connect(self._toggle_wake_word)
+        self.a_call_tray = QAction(self._call_menu_text(), self)
+        self.a_call_tray.triggered.connect(self._toggle_call_mode)
         self.a_startup_tray = QAction(self._startup_menu_text(), self)
         self.a_startup_tray.setEnabled(startup_supported())
         self.a_startup_tray.triggered.connect(self._toggle_startup)
@@ -1891,6 +2101,8 @@ class JarvisOverlayApp(QWidget):
         menu.addAction(a_hud)
         menu.addAction(a_mic)
         menu.addAction(self.a_wake_tray)
+        menu.addAction(self.a_call_tray)
+        self._add_persona_menu(menu)
         menu.addAction(self.a_startup_tray)
         menu.addAction(self.a_admin_tray)
         menu.addAction(a_cfg)
@@ -1945,6 +2157,7 @@ class JarvisOverlayApp(QWidget):
         if not cleaned:
             return
         self.mode = "analyzing"
+        self.island.show_text(f"“{cleaned}”")
         self.drawer.set_status("말씀하신 내용을 판단하는 중…", is_listening=False)
 
         def _worker() -> None:
@@ -1959,6 +2172,7 @@ class JarvisOverlayApp(QWidget):
                     gemini_api_key=self.config.get("geminiApiKey", ""),
                     ollama_model=self.config.get("ollamaModel", "gemma3"),
                     context=context,
+                    persona=self._persona(),
                 )
                 self.storage.save_judgment(res)
                 self.signals.judgment_ready.emit(res)
@@ -1993,7 +2207,11 @@ class JarvisOverlayApp(QWidget):
         self._speak_result(message)
 
     def _speak(self, text: str) -> bool:
-        """Speak through the echo-guarded TTS path with the chosen voice. False if TTS is off."""
+        """Speak through the echo-guarded TTS path with the chosen voice. False if TTS is off.
+
+        The caption bar shows the text either way.
+        """
+        self.island.show_text(text)
         if not (self.config.get("ttsEnabled", True) and (text or "").strip()):
             return False
         speak_text_async(
@@ -2023,7 +2241,7 @@ class JarvisOverlayApp(QWidget):
                 target_hwnd=self._last_target_hwnd,
             )
             message = result.get("message", "")
-            self.drawer.set_status(message if result.get("ok") else f"실행 실패: {message}")
+            self._report(message if result.get("ok") else f"실행 실패: {message}")
             return result
         if action_type in DESKTOP_ACTION_TYPES:
             try:
@@ -2038,7 +2256,7 @@ class JarvisOverlayApp(QWidget):
                 logger.exception("데스크톱 액션 실행 오류 (type=%s)", action_type)
                 result = {"ok": False, "message": f"실행 오류: {exc}"}
             message = result.get("message", "")
-            self.drawer.set_status(message if result.get("ok") else f"실행 실패: {message}")
+            self._report(message if result.get("ok") else f"실행 실패: {message}")
             if speak and result.get("ok") and action_type == "query_history":
                 self._speak_result(message)
             return result
@@ -2050,7 +2268,7 @@ class JarvisOverlayApp(QWidget):
                     payload.get("content") or "",
                     payload.get("createdAt"),
                 )
-                self.drawer.set_status(f"마크다운 파일 저장 완료: {saved.name}")
+                self._report(f"마크다운 파일 저장 완료: {saved.name}")
             elif action_type == "sheet_append":
                 saved = self.storage.append_expense_csv(
                     payload.get("date") or "",
@@ -2058,7 +2276,7 @@ class JarvisOverlayApp(QWidget):
                     payload.get("amount") or 0,
                     payload.get("memo") or "",
                 )
-                self.drawer.set_status(f"CSV 시트 기록 완료: {saved.name}")
+                self._report(f"CSV 시트 기록 완료: {saved.name}")
             elif action_type == "calendar_create":
                 saved = self.storage.save_ics_event(
                     payload.get("title") or action.get("title") or "새 일정",
@@ -2066,24 +2284,27 @@ class JarvisOverlayApp(QWidget):
                     payload.get("description") or "",
                 )
                 open_google_calendar(payload, action.get("title", ""))
-                self.drawer.set_status(f".ics 저장 및 캘린더 열기 완료: {saved.name}")
+                self._report(f".ics 저장 및 캘린더 열기 완료: {saved.name}")
             elif action_type == "email_draft":
                 open_gmail_draft(payload, action.get("title", ""))
-                self.drawer.set_status("Gmail 초안 창을 열었습니다.")
+                self._report("Gmail 초안 창을 열었습니다.")
         except Exception as exc:
             logger.exception("액션 실행 오류 (type=%s)", action_type)
-            self.drawer.set_status(f"실행 오류: {exc}")
+            self._report(f"실행 오류: {exc}")
             result = {"ok": False, "message": f"실행 오류: {exc}"}
         return result
 
     def _apply_hud(self) -> None:
         self.drawer.apply_theme(self.hud["theme"])
         self.drawer.set_widgets(self.hud["widgets"])
+        self.island.apply_theme(self.hud["theme"])
 
     def open_settings(self) -> None:
-        dlg = SettingsDialog(self.config, self, hud=self.hud)
+        persona, call_mode = self._persona(), self.wake_sm.call_mode
+        dlg = SettingsDialog(self.config, self, hud=self.hud, persona=persona, call_mode=call_mode)
         if dlg.exec() == QDialog.Accepted:
-            was_enabled = self._wake_enabled()
+            if dlg.persona_combo.currentData() != persona:
+                self.storage.set_setting(PERSONA_SETTING_KEY, dlg.persona_combo.currentData())
             self.config.update(dlg.get_values())
             save_config(self.config, self.storage)
             self.hud = validate_hud_config(dlg.get_hud_values())
@@ -2093,9 +2314,9 @@ class JarvisOverlayApp(QWidget):
             self._rebuild_wake_machine()
             self._update_wake_tray_text()
             self.drawer.set_voice_pill(self.config.get("ttsVoice", DEFAULT_TTS_VOICE))
-            if was_enabled and not self._wake_enabled() and self._listen_source in ("wake", "command"):
-                if self.recorder.is_recording:
-                    self.recorder.stop()
+            self._stop_background_capture()
+            if dlg.call_check.isChecked() != call_mode:  # else keep a "대화 끝" said meanwhile
+                self._set_call_mode(dlg.call_check.isChecked())
             self.drawer.set_status("설정을 저장했습니다. 바로 음성 인식을 테스트해 보세요.")
             self._schedule_wake_listen()
 
@@ -2114,12 +2335,15 @@ class JarvisOverlayApp(QWidget):
         if self._listen_source == "confirm":
             self._handle_confirmation(text)
             return
-        # Wake word OFF, or an explicit orb click: behave exactly like Phase 1.
-        if not self._wake_enabled() or self._listen_source == "manual":
+        if self._listen_source == "manual":  # an explicit orb click runs whatever was said
+            if self.wake_sm.call_mode and is_call_end_phrase(text):
+                self._set_call_mode(False)
+                return
             self.drawer.input_box.setText(text)
             self.run_judgment(text)
             return
-        self._handle_wake_transcript(text)
+        if self._standby_active():  # else: switched off mid-sentence, drop what was overheard
+            self._handle_wake_transcript(text)
 
     def _on_judgment_ready(self, result: dict[str, Any]) -> None:
         self.mode = "standby"
@@ -2177,16 +2401,16 @@ class JarvisOverlayApp(QWidget):
         elif source != "wake":  # the silent standby loop's "no speech" is routine: don't spam
             logger.info("인식 실패(source=%s): %s", source, msg)
         # "No speech" style errors from the silent background loop are expected: stay quiet.
-        if not (self._wake_enabled() and source == "wake" and not hard):
+        if not (self._standby_active() and source == "wake" and not hard):
             self.drawer.set_status(msg, is_listening=False)
 
-        if not self._wake_enabled():
+        if not self._standby_active():
             return
         if hard:
             # Judgment failures and mic/device failures: re-arm with exponential backoff so a
             # broken microphone cannot make the loop spin.
             delay = self._wake_backoff_ms()
-            self.drawer.set_status(f"{msg} — {delay / 1000:.1f}초 후 호출어 대기를 다시 시작합니다.")
+            self.drawer.set_status(f"{msg} — {delay / 1000:.1f}초 후 듣기를 다시 시작합니다.")
             self._schedule_wake_listen(delay)
         else:
             self._schedule_wake_listen()
@@ -2439,6 +2663,10 @@ class JarvisOverlayApp(QWidget):
 
         a_wake = menu.addAction(self._wake_menu_text())
         a_wake.triggered.connect(self._toggle_wake_word)
+
+        a_call = menu.addAction(self._call_menu_text())
+        a_call.triggered.connect(self._toggle_call_mode)
+        self._add_persona_menu(menu)
 
         a_startup = menu.addAction(self._startup_menu_text())
         a_startup.setEnabled(startup_supported())

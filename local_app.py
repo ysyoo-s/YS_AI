@@ -22,9 +22,10 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from backend import APP_VERSION
 from backend.hud_config import get_system_stats, load_hud_config, validate_hud_config
 from backend.judgment_engine import is_ollama_available, judge_utterance
-from backend.personas import PERSONAS, get_persona
+from backend.personas import PERSONA_SETTING_KEY, PERSONAS, get_persona
 from backend.storage import LocalStorage
 from backend.app_logging import get_logger, setup_app_logger
 from backend.desktop_actions import (
@@ -44,10 +45,8 @@ from backend.wake_word import (
     resolve_wake_engine,
 )
 
-APP_VERSION = "1.0.0"
 logger = get_logger("ys_ai.local_app")
 
-PERSONA_SETTING_KEY = "persona"
 SESSION_COOKIE = "ys_session"
 MAX_LOGIN_FAILURES = 5
 LOGIN_LOCK_SECONDS = 60.0

@@ -208,12 +208,12 @@ class TestAppLogger(unittest.TestCase):
 class TestVersion(unittest.TestCase):
     def test_package_json_matches_app_version(self):
         package = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
-        self.assertEqual(package["version"], "1.0.0")
         self.assertEqual(APP_VERSION, package["version"])
 
     def test_changelog_has_release_entry(self):
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertIn("## [1.0.0]", changelog)
+        self.assertIn(f"## [{APP_VERSION}]", changelog)
 
     def test_spec_bundles_new_modules(self):
         spec = (ROOT / "voice_assistant.spec").read_text(encoding="utf-8")
@@ -233,7 +233,7 @@ class TestVersion(unittest.TestCase):
             server.timer_manager.cancel_all()
             server.server_close()
             tmp.cleanup()
-        self.assertEqual(health["version"], "1.0.0")
+        self.assertEqual(health["version"], APP_VERSION)
         self.assertTrue(health["ok"])
 
 
