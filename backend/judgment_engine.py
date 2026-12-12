@@ -334,7 +334,11 @@ VISION_DESCRIBE_VERB = r"(뭐|무슨|어떤|설명|읽어|요약|알려|해석)"
 # gemini-2.5-flash is closed to new API keys ("no longer available to new users", 2026-12).
 GEMINI_MODEL = "gemini-3.5-flash"
 VISION_MODEL = GEMINI_MODEL
+# Free-tier quota is counted per model. gemini-2.5-flash-lite answers 404 to new keys too.
+VISION_FALLBACK_MODELS = (VISION_MODEL, "gemini-3.5-flash-lite")
 VISION_TIMEOUT_SECONDS = 30
+VISION_OLLAMA_TIMEOUT_SECONDS = 60  # local image inference, including loading the model
+VISION_QUOTA_MESSAGE = "Gemini 무료 사용 한도에 도달했어요. 잠시 후 다시 시도하거나 Ollama를 켜 주세요."
 
 
 def _detect_vision(text: str) -> tuple[str, str] | None:
@@ -378,44 +382,85 @@ def judge_vision_command(text: str, urgency: str = "normal") -> dict[str, Any] |
     return _command_result(text, "screen_vision", [action], "화면 인식 요청이 감지되었습니다.", reply, urgency)
 
 
-def _gemini_vision(image: bytes, mime: str, prompt: str, api_key: str, *, json_mode: bool, urlopen: Any) -> str:
+def _gemini_vision(
+    image: bytes, mime: str, prompt: str, api_key: str, *, json_mode: bool, urlopen: Any, ollama_model: str
+) -> str:
+    """Try each Gemini model; when the free quota is used up, a running Ollama answers instead."""
     if not (api_key or "").strip():
         raise ValueError("화면 인식은 설정에서 Gemini API 키를 넣어야 쓸 수 있어요.")
-    config: dict[str, Any] = {"temperature": 0.1}
+    image_b64 = base64.b64encode(image).decode("ascii")
+    config: dict[str, Any] = {"temperature": 0.1, "thinkingConfig": {"thinkingLevel": "minimal"}}
     if json_mode:
         config["responseMimeType"] = "application/json"
     body = json.dumps(
         {
             "contents": [{"parts": [
-                {"inline_data": {"mime_type": mime, "data": base64.b64encode(image).decode("ascii")}},
+                {"inline_data": {"mime_type": mime, "data": image_b64}},
                 {"text": prompt},
             ]}],
             "generationConfig": config,
         }
     ).encode("utf-8")
+    errors: list[urllib.error.HTTPError] = []
+    for model in VISION_FALLBACK_MODELS:
+        req = urllib.request.Request(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+            data=body,
+            headers={"Content-Type": "application/json", "x-goog-api-key": api_key.strip()},
+            method="POST",
+        )
+        try:
+            with urlopen(req, timeout=VISION_TIMEOUT_SECONDS) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            return data["candidates"][0]["content"]["parts"][0]["text"]
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (404, 429):
+                raise
+            errors.append(exc)
+    if all(exc.code == 404 for exc in errors):  # not a quota problem
+        raise errors[-1]
+    if is_ollama_available():
+        try:
+            return _ollama_vision(image_b64, prompt, ollama_model, json_mode=json_mode, urlopen=urlopen)
+        except Exception as exc:  # e.g. the model is not installed or cannot read images
+            raise RuntimeError(VISION_QUOTA_MESSAGE) from exc
+    raise RuntimeError(VISION_QUOTA_MESSAGE) from errors[-1]
+
+
+def _ollama_vision(image_b64: str, prompt: str, model: str, *, json_mode: bool, urlopen: Any) -> str:
+    payload: dict[str, Any] = {"model": model, "prompt": prompt, "images": [image_b64], "stream": False}
+    if json_mode:
+        payload["format"] = "json"
     req = urllib.request.Request(
-        f"https://generativelanguage.googleapis.com/v1beta/models/{VISION_MODEL}:generateContent",
-        data=body,
-        headers={"Content-Type": "application/json", "x-goog-api-key": api_key.strip()},
+        "http://127.0.0.1:11434/api/generate",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urlopen(req, timeout=VISION_TIMEOUT_SECONDS) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    return data["candidates"][0]["content"]["parts"][0]["text"]
+    with urlopen(req, timeout=VISION_OLLAMA_TIMEOUT_SECONDS) as resp:
+        return json.loads(resp.read().decode("utf-8"))["response"]
 
 
-def describe_screen(image: bytes, api_key: str, question: str = "", *, mime: str = "image/jpeg", urlopen: Any = None) -> str:
+def describe_screen(
+    image: bytes, api_key: str, question: str = "", *, mime: str = "image/jpeg", urlopen: Any = None,
+    ollama_model: str = "gemma3",
+) -> str:
     """Read-only: a short spoken Korean answer about the screenshot."""
     prompt = (
         "이 이미지는 사용자의 현재 PC 화면이다. 한국어로 3문장 이내, 소리 내어 읽기 좋게 답하라. "
         "에러가 보이면 원인과 해결 방법을 짧게 설명하라. 비밀번호·카드번호 같은 민감한 값은 읽지 마라.\n"
         f"사용자 질문: {question or '지금 화면이 뭐야?'}"
     )
-    text = _gemini_vision(image, mime, prompt, api_key, json_mode=False, urlopen=urlopen or urllib.request.urlopen)
+    text = _gemini_vision(
+        image, mime, prompt, api_key, json_mode=False, urlopen=urlopen or urllib.request.urlopen, ollama_model=ollama_model
+    )
     return text.strip()
 
 
-def locate_on_screen(image: bytes, api_key: str, target: str, *, mime: str = "image/jpeg", urlopen: Any = None) -> dict[str, Any]:
+def locate_on_screen(
+    image: bytes, api_key: str, target: str, *, mime: str = "image/jpeg", urlopen: Any = None,
+    ollama_model: str = "gemma3",
+) -> dict[str, Any]:
     """Find ``target`` on the screenshot: {"found", "x", "y" (0..1000, x = left->right), "label"}."""
     prompt = (
         "이 이미지는 사용자의 PC 화면이다. 사용자가 클릭하려는 대상을 찾아라.\n"
@@ -424,7 +469,9 @@ def locate_on_screen(image: bytes, api_key: str, target: str, *, mime: str = "im
         "x는 왼쪽 0 → 오른쪽 1000, y는 위 0 → 아래 1000으로 정규화한 대상의 중심점이다. "
         "확실하지 않으면 found를 false로 하라."
     )
-    raw = _gemini_vision(image, mime, prompt, api_key, json_mode=True, urlopen=urlopen or urllib.request.urlopen)
+    raw = _gemini_vision(
+        image, mime, prompt, api_key, json_mode=True, urlopen=urlopen or urllib.request.urlopen, ollama_model=ollama_model
+    )
     try:
         parsed = json.loads(raw)
         x, y = float(parsed.get("x")), float(parsed.get("y"))

@@ -6,12 +6,15 @@ import json
 import os
 import sys
 import unittest
+import urllib.error
 from unittest import mock
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from backend import pc_control  # noqa: E402
 from backend.judgment_engine import (  # noqa: E402
+    VISION_FALLBACK_MODELS,
+    VISION_QUOTA_MESSAGE,
     _normalize_llm_result,
     describe_screen,
     judge_utterance,
@@ -133,6 +136,57 @@ class GeminiVisionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             describe_screen(b"img", "  ", urlopen=urlopen)
         urlopen.assert_not_called()
+
+
+class VisionQuotaTests(unittest.TestCase):
+    """HTTP 429 / 404: next Gemini model -> local Ollama -> Korean guidance."""
+
+    def run_vision(self, *replies, ollama=False, call=describe_screen, **kw):
+        """``replies``: an HTTP error code or a response payload for each request in turn."""
+        self.requests = []
+        queue = list(replies)
+
+        def urlopen(req, timeout=None):
+            self.requests.append((req.full_url, json.loads(req.data.decode("utf-8"))))
+            reply = queue.pop(0)
+            if isinstance(reply, int):
+                error = urllib.error.HTTPError(req.full_url, reply, "Too Many Requests", {}, io.BytesIO())
+                self.addCleanup(error.close)
+                raise error
+            return FakeResponse(json.dumps(reply).encode("utf-8"))
+
+        with mock.patch("backend.judgment_engine.is_ollama_available", return_value=ollama):
+            return call(b"img", "k", "설정 버튼", urlopen=urlopen, **kw)
+
+    GEMINI = {"candidates": [{"content": {"parts": [{"text": "메모장이에요."}]}}]}
+
+    def test_next_model_on_429_or_404(self):
+        for code in (429, 404):
+            self.assertEqual(self.run_vision(code, self.GEMINI), "메모장이에요.")
+            for (url, body), model in zip(self.requests, VISION_FALLBACK_MODELS, strict=True):
+                self.assertIn(f"/{model}:", url)
+                self.assertEqual(body["generationConfig"]["thinkingConfig"], {"thinkingLevel": "minimal"})
+
+    def test_ollama_when_every_model_is_out_of_quota(self):
+        answer = {"response": '{"found": true, "x": 10, "y": 20, "label": "설정"}'}
+        res = self.run_vision(429, 429, answer, ollama=True, call=locate_on_screen, ollama_model="llava")
+        self.assertEqual((res["x"], res["y"]), (10.0, 20.0))
+        url, body = self.requests[-1]
+        self.assertEqual(url, "http://127.0.0.1:11434/api/generate")
+        self.assertEqual((body["model"], body["format"]), ("llava", "json"))
+        self.assertEqual(base64.b64decode(body["images"][0]), b"img")
+
+    def test_korean_guidance_when_nothing_is_left(self):
+        for replies, ollama in (((429, 429), False), ((429, 404), False), ((429, 429, 404), True)):
+            with self.assertRaises(RuntimeError) as caught:
+                self.run_vision(*replies, ollama=ollama)
+            self.assertEqual(str(caught.exception), VISION_QUOTA_MESSAGE)
+
+    def test_other_errors_are_not_hidden(self):
+        for replies in ((403,), (404, 404)):
+            with self.assertRaises(urllib.error.HTTPError):
+                self.run_vision(*replies, ollama=True)
+            self.assertEqual(len(self.requests), len(replies))
 
 
 class VisionClickTests(unittest.TestCase):

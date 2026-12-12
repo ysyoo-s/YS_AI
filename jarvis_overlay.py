@@ -1992,13 +1992,16 @@ class JarvisOverlayApp(QWidget):
         self.mode = "analyzing"
         self.drawer.set_status("화면을 보는 중…")
 
+        ollama_model = self.config.get("ollamaModel") or "gemma3"
+
         def _worker() -> None:
             try:
                 if kind == "describe":
-                    out = {"kind": kind, "text": describe_screen(image, api_key, payload.get("question", ""))}
+                    question = payload.get("question", "")
+                    out = {"kind": kind, "text": describe_screen(image, api_key, question, ollama_model=ollama_model)}
                 else:
                     target = payload.get("target", "")
-                    out = {"kind": kind, "target": target, **locate_on_screen(image, api_key, target)}
+                    out = {"kind": kind, "target": target, **locate_on_screen(image, api_key, target, ollama_model=ollama_model)}
             except Exception as exc:
                 logger.warning("화면 인식 실패: %s", exc)
                 out = {"kind": "error", "text": f"화면 인식에 실패했어요: {exc}"}
