@@ -336,6 +336,8 @@ VISION_FALLBACK_MODELS = (VISION_MODEL, "gemini-3.5-flash-lite")
 VISION_TIMEOUT_SECONDS = 30
 VISION_OLLAMA_TIMEOUT_SECONDS = 60  # local image inference, including loading the model
 VISION_QUOTA_MESSAGE = "Gemini 무료 사용 한도에 도달했어요. 잠시 후 다시 시도하거나 Ollama를 켜 주세요."
+VISION_OLLAMA_FAILED_MESSAGE = "Gemini 무료 사용 한도에 도달했고 Ollama도 답하지 못했어요. 잠시 후 다시 시도해 주세요."
+VISION_CLICK_QUOTA_MESSAGE = "Gemini 무료 사용 한도에 도달해서 클릭할 곳을 찾지 못했어요. 잠시 후 다시 시도해 주세요."
 
 
 def _detect_vision(text: str) -> tuple[str, str] | None:
@@ -380,9 +382,12 @@ def judge_vision_command(text: str, urgency: str = "normal") -> dict[str, Any] |
 
 
 def _gemini_vision(
-    image: bytes, mime: str, prompt: str, api_key: str, *, json_mode: bool, urlopen: Any, ollama_model: str
+    image: bytes, mime: str, prompt: str, api_key: str, *, json_mode: bool, urlopen: Any, ollama_model: str | None
 ) -> str:
-    """Try each Gemini model; when the free quota is used up, a running Ollama answers instead."""
+    """Try each Gemini model; when the free quota is used up, a running Ollama answers instead.
+
+    ``ollama_model=None`` never uses Ollama.
+    """
     if not (api_key or "").strip():
         raise ValueError("화면 인식은 설정에서 Gemini API 키를 넣어야 쓸 수 있어요.")
     image_b64 = base64.b64encode(image).decode("ascii")
@@ -416,18 +421,18 @@ def _gemini_vision(
             errors.append(exc)
     if all(exc.code == 404 for exc in errors):  # not a quota problem
         raise errors[-1]
+    if ollama_model is None:
+        raise RuntimeError(VISION_CLICK_QUOTA_MESSAGE) from errors[-1]
     if is_ollama_available():
         try:
-            return _ollama_vision(image_b64, prompt, ollama_model, json_mode=json_mode, urlopen=urlopen)
-        except Exception as exc:  # e.g. the model is not installed or cannot read images
-            raise RuntimeError(VISION_QUOTA_MESSAGE) from exc
+            return _ollama_vision(image_b64, prompt, ollama_model, urlopen=urlopen)
+        except Exception as exc:  # e.g. too slow, the model is not installed or cannot read images
+            raise RuntimeError(VISION_OLLAMA_FAILED_MESSAGE) from exc
     raise RuntimeError(VISION_QUOTA_MESSAGE) from errors[-1]
 
 
-def _ollama_vision(image_b64: str, prompt: str, model: str, *, json_mode: bool, urlopen: Any) -> str:
-    payload: dict[str, Any] = {"model": model, "prompt": prompt, "images": [image_b64], "stream": False}
-    if json_mode:
-        payload["format"] = "json"
+def _ollama_vision(image_b64: str, prompt: str, model: str, *, urlopen: Any) -> str:
+    payload = {"model": model, "prompt": prompt, "images": [image_b64], "stream": False}
     req = urllib.request.Request(
         "http://127.0.0.1:11434/api/generate",
         data=json.dumps(payload).encode("utf-8"),
@@ -455,10 +460,13 @@ def describe_screen(
 
 
 def locate_on_screen(
-    image: bytes, api_key: str, target: str, *, mime: str = "image/jpeg", urlopen: Any = None,
-    ollama_model: str = "gemma3",
+    image: bytes, api_key: str, target: str, *, mime: str = "image/jpeg", urlopen: Any = None
 ) -> dict[str, Any]:
-    """Find ``target`` on the screenshot: {"found", "x", "y" (0..1000, x = left->right), "label"}."""
+    """Find ``target`` on the screenshot: {"found", "x", "y" (0..1000, x = left->right), "label"}.
+
+    Gemini only: gemma3 names the right button but points at the wrong place, so the spoken
+    confirmation would approve a wrong click.
+    """
     prompt = (
         "이 이미지는 사용자의 PC 화면이다. 사용자가 클릭하려는 대상을 찾아라.\n"
         f"대상: {target}\n"
@@ -467,7 +475,7 @@ def locate_on_screen(
         "확실하지 않으면 found를 false로 하라."
     )
     raw = _gemini_vision(
-        image, mime, prompt, api_key, json_mode=True, urlopen=urlopen or urllib.request.urlopen, ollama_model=ollama_model
+        image, mime, prompt, api_key, json_mode=True, urlopen=urlopen or urllib.request.urlopen, ollama_model=None
     )
     try:
         parsed = json.loads(raw)
