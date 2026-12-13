@@ -31,6 +31,12 @@ Antigravity 쪽 규칙은 사용자 PC의 `~/.gemini/config/GEMINI.md`에 있다
    - 같은 로컬 저장소를 Antigravity와 함께 쓰므로, 작업 전 `git status`와 최신 `main` 동기화 상태를 확인한다.
    - Antigravity가 테스트·리뷰 중일 때는 같은 폴더에서 브랜치를 바꾸거나 파일을 고치지 않는다.
    - 내 작업과 관계없는 로컬 변경은 건드리지 않는다.
+6. **Ponytail 원칙으로 구현한다.**
+   - 출처: [DietrichGebert/ponytail](https://github.com/DietrichGebert/ponytail) (MIT, v5.3.3). 스킬 6종은 전역 `~/.claude/skills/ponytail*`에 설치되어 있다.
+   - 코드를 작성·수정할 때는 `ponytail` 스킬(full 레벨) 원칙을 따른다: 작업을 완전히 끝내는 가장 작은 변경, 요청하지 않은 기능·옵션·추상화 금지, 기존 코드·표준 라이브러리·설치된 의존성 우선, 위험한 새 로직에는 작은 테스트 하나.
+   - 검증(신뢰 경계), 데이터 손실을 막는 에러 처리, 보안, 접근성, 사용자가 요청한 것은 절대 줄이지 않는다.
+   - 계획서가 정한 범위가 Ponytail보다 우선한다. 계획서의 항목을 Ponytail 이유로 빼야 할 것 같으면, 빼지 말고 사용자에게 먼저 알린다.
+   - 알려진 한계가 있는 지름길은 `shortcut: <한계>, <업그레이드 시점>` 주석으로 남긴다.
 
 ## 프로젝트 메모
 
