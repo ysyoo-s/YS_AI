@@ -13,7 +13,9 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from backend import pc_control  # noqa: E402
 from backend.judgment_engine import (  # noqa: E402
+    VISION_CLICK_QUOTA_MESSAGE,
     VISION_FALLBACK_MODELS,
+    VISION_OLLAMA_FAILED_MESSAGE,
     VISION_QUOTA_MESSAGE,
     _normalize_llm_result,
     describe_screen,
@@ -168,19 +170,28 @@ class VisionQuotaTests(unittest.TestCase):
                 self.assertEqual(body["generationConfig"]["thinkingConfig"], {"thinkingLevel": "minimal"})
 
     def test_ollama_when_every_model_is_out_of_quota(self):
-        answer = {"response": '{"found": true, "x": 10, "y": 20, "label": "설정"}'}
-        res = self.run_vision(429, 429, answer, ollama=True, call=locate_on_screen, ollama_model="llava")
-        self.assertEqual((res["x"], res["y"]), (10.0, 20.0))
+        res = self.run_vision(429, 429, {"response": "계산기예요."}, ollama=True, ollama_model="llava")
+        self.assertEqual(res, "계산기예요.")
         url, body = self.requests[-1]
         self.assertEqual(url, "http://127.0.0.1:11434/api/generate")
-        self.assertEqual((body["model"], body["format"]), ("llava", "json"))
+        self.assertEqual(body["model"], "llava")
         self.assertEqual(base64.b64decode(body["images"][0]), b"img")
 
     def test_korean_guidance_when_nothing_is_left(self):
-        for replies, ollama in (((429, 429), False), ((429, 404), False), ((429, 429, 404), True)):
+        for replies, ollama, message in (
+            ((429, 429), False, VISION_QUOTA_MESSAGE),
+            ((429, 404), False, VISION_QUOTA_MESSAGE),
+            ((429, 429, 404), True, VISION_OLLAMA_FAILED_MESSAGE),
+        ):
             with self.assertRaises(RuntimeError) as caught:
                 self.run_vision(*replies, ollama=ollama)
-            self.assertEqual(str(caught.exception), VISION_QUOTA_MESSAGE)
+            self.assertEqual(str(caught.exception), message)
+
+    def test_click_never_uses_ollama(self):
+        with self.assertRaises(RuntimeError) as caught:
+            self.run_vision(429, 429, ollama=True, call=locate_on_screen)
+        self.assertEqual(str(caught.exception), VISION_CLICK_QUOTA_MESSAGE)
+        self.assertEqual(len(self.requests), 2)
 
     def test_other_errors_are_not_hidden(self):
         for replies in ((403,), (404, 404)):

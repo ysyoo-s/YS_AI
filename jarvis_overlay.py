@@ -2001,7 +2001,7 @@ class JarvisOverlayApp(QWidget):
                     out = {"kind": kind, "text": describe_screen(image, api_key, question, ollama_model=ollama_model)}
                 else:
                     target = payload.get("target", "")
-                    out = {"kind": kind, "target": target, **locate_on_screen(image, api_key, target, ollama_model=ollama_model)}
+                    out = {"kind": kind, "target": target, **locate_on_screen(image, api_key, target)}
             except Exception as exc:
                 logger.warning("화면 인식 실패: %s", exc)
                 out = {"kind": "error", "text": f"화면 인식에 실패했어요: {exc}"}
